@@ -379,7 +379,8 @@ export function buildPreparedScene(
   splitNote = 60,
   tempoScale = 1.0,
   enableBall2 = true,
-  quantizeGrid: QuantizeGrid = 'off'
+  quantizeGrid: QuantizeGrid = 'off',
+  canvasHeight = CANVAS_HEIGHT
 ): PreparedScene {
   const safeScale = Math.max(0.4, Math.min(2.0, tempoScale));
   const secPerBeat = 60 / song.bpm;
@@ -465,13 +466,16 @@ export function buildPreparedScene(
     maxMidi = Math.min(127, maxMidi + 1);
   }
 
-  const yTopPad = 280; // Generous headroom for Hook Text & high bounce arcs
-  const yBottomPad = CANVAS_HEIGHT - 190;
+  const isLandscape = canvasHeight < 1400;
+  const yTopPad = isLandscape ? 165 : 280; // Generous headroom for Hook Text & high bounce arcs
+  const yBottomPad = canvasHeight - (isLandscape ? 115 : 190);
   const usableHeight = yBottomPad - yTopPad;
   const pitchSpan = Math.max(1, maxMidi - minMidi);
 
   const semitoneStep = usableHeight / pitchSpan;
-  const barHeight = Math.round(Math.max(18, Math.min(34, semitoneStep * 0.78)));
+  const barHeight = isLandscape
+    ? Math.round(Math.max(12, Math.min(24, semitoneStep * 0.78)))
+    : Math.round(Math.max(18, Math.min(34, semitoneStep * 0.78)));
 
   const midiToY = (midi: number) => {
     const normalized = (midi - minMidi) / pitchSpan;

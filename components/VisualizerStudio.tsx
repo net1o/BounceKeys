@@ -5,14 +5,20 @@ import { Midi } from '@tonejs/midi';
 import * as Tone from 'tone';
 import {
   Download,
+  Eye,
+  EyeOff,
   Film,
+  Maximize2,
   Music,
+  Palette,
   Pause,
   Play,
   RotateCcw,
   Sliders,
+  Smartphone,
   Sparkles,
   Square,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import {
@@ -21,24 +27,28 @@ import {
   DEMO_PRESETS,
   DemoPresetId,
   ParsedSong,
+  QuantizeGrid,
   buildPreparedScene,
   createDemoMidi,
   extractSongFromMidi,
   midiNumberToFullName,
-  QuantizeGrid,
 } from '@/lib/midi-engine';
 import {
   BG_THEMES,
   BgThemeId,
   NoteColorMode,
   ReelCanvasEngine,
+  VISUAL_THEME_PRESETS,
+  VisualThemePresetId,
 } from '@/lib/canvas-renderer';
 import { generateStandaloneHtml } from '@/lib/standalone-html';
 
 type StudioTab = 'source' | 'physics' | 'visuals';
+type StudioUiLayout = 'default' | 'minimalist';
+type CanvasAspectMode = 'vertical' | 'landscape';
 
-const BALL1_PRESETS = ['#FF2E54', '#F97316', '#FACC15', '#EC4899'];
-const BALL2_PRESETS = ['#A5F3FC', '#38BDF8', '#34D399', '#C084FC'];
+const BALL1_PRESETS = ['#FF2E54', '#FB7185', '#F8FAFC', '#34D399'];
+const BALL2_PRESETS = ['#22D3EE', '#FBBF24', '#94A3B8', '#67E8F9'];
 
 function formatClock(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
@@ -48,15 +58,21 @@ function formatClock(seconds: number): string {
 }
 
 export default function VisualizerStudio() {
-  // Active Sidebar Tab
+  // Active Sidebar Tab & Studio Layout / Aspect Mode
   const [activeTab, setActiveTab] = useState<StudioTab>('source');
+  const [uiLayout, setUiLayout] = useState<StudioUiLayout>('default');
+  const [isPanelInteracting, setIsPanelInteracting] = useState<boolean>(false);
+  const [aspectMode, setAspectMode] = useState<CanvasAspectMode>('vertical');
+
+  const canvasW = aspectMode === 'vertical' ? CANVAS_WIDTH : 1920;
+  const canvasH = aspectMode === 'vertical' ? CANVAS_HEIGHT : 1080;
 
   // Song & Track state (lazily initialized with built-in 2-hand demo melody)
   const [initialDemo] = useState<ParsedSong>(() =>
     extractSongFromMidi(createDemoMidi('midnight-rain'), 'Midnight Rain Etude')
   );
   const [song, setSong] = useState<ParsedSong | null>(initialDemo);
-  const [activeDemoId, setActiveDemoId] = useState<DemoPresetId>('midnight-rain');
+  const [activeDemoId, setActiveDemoId] = useState<DemoPresetId | null>('midnight-rain');
   const [sourceLabel, setSourceLabel] = useState<string>('Midnight Rain Etude (Demo)');
   const [ball1TrackIndex, setBall1TrackIndex] = useState<number>(
     () => initialDemo.tracks[0]?.index ?? 0
@@ -83,19 +99,22 @@ export default function VisualizerStudio() {
   const [revealTitle, setRevealTitle] = useState<string>(initialDemo.title);
   const [watermarkText, setWatermarkText] = useState<string>('');
 
-  // Physics & Visual Customization
+  // Visual Theme Preset & Physics / Visual Customization
+  const [visualThemeId, setVisualThemeId] = useState<VisualThemePresetId>('midnight-neon');
   const [ball1Color, setBall1Color] = useState<string>('#FF2E54');
-  const [ball2Color, setBall2Color] = useState<string>('#A5F3FC');
+  const [ball2Color, setBall2Color] = useState<string>('#22D3EE');
   const [scrollSpeed, setScrollSpeed] = useState<number>(380);
   const [bounceHeight, setBounceHeight] = useState<number>(1.0);
   const [ballRadius, setBallRadius] = useState<number>(17);
   const [trailLength, setTrailLength] = useState<number>(0.75);
   const [playheadRatio, setPlayheadRatio] = useState<number>(0.34);
+  const [bloomIntensity, setBloomIntensity] = useState<number>(1.0);
   const [bgTheme, setBgTheme] = useState<BgThemeId>('navy');
   const [noteColorMode, setNoteColorMode] = useState<NoteColorMode>('pitch');
   const [showNoteLabels, setShowNoteLabels] = useState<boolean>(true);
   const [showGridLines, setShowGridLines] = useState<boolean>(true);
   const [showRipples, setShowRipples] = useState<boolean>(true);
+  const [showParticleBurst, setShowParticleBurst] = useState<boolean>(true);
 
   // Playback & Export state
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -121,7 +140,24 @@ export default function VisualizerStudio() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const exportCancelledRef = useRef<boolean>(false);
 
-  // Build prepared scene whenever song, track mapping, split note, tempoScale, or quantizeGrid changes
+  const activeThemePreset = useMemo(
+    () =>
+      VISUAL_THEME_PRESETS.find((t) => t.id === visualThemeId) ??
+      VISUAL_THEME_PRESETS[0],
+    [visualThemeId]
+  );
+
+  const applyVisualThemePreset = useCallback((id: VisualThemePresetId) => {
+    const preset = VISUAL_THEME_PRESETS.find((t) => t.id === id);
+    if (!preset) return;
+    setVisualThemeId(id);
+    setBgTheme(preset.bgTheme);
+    setNoteColorMode(preset.noteColorMode);
+    setBall1Color(preset.ball1Color);
+    setBall2Color(preset.ball2Color);
+  }, []);
+
+  // Build prepared scene whenever song, track mapping, split note, tempoScale, quantizeGrid, or canvasH changes
   const scene = useMemo(() => {
     if (!song || song.tracks.length === 0) return null;
     return buildPreparedScene(
@@ -132,23 +168,38 @@ export default function VisualizerStudio() {
       splitNote,
       tempoScale,
       enableBall2,
-      quantizeGrid
+      quantizeGrid,
+      canvasH
     );
-  }, [song, ball1TrackIndex, ball2TrackIndex, autoSplitMiddleC, splitNote, tempoScale, enableBall2, quantizeGrid]);
+  }, [
+    song,
+    ball1TrackIndex,
+    ball2TrackIndex,
+    autoSplitMiddleC,
+    splitNote,
+    tempoScale,
+    enableBall2,
+    quantizeGrid,
+    canvasH,
+  ]);
 
-  const effectiveDuration = scene?.effectiveDuration ?? song?.duration ?? 21;
+  const effectiveDuration = scene?.effectiveDuration ?? song?.duration ?? 0;
 
   // Mutable render state ref so 60 FPS rAF loop reads latest sliders with zero re-bind
   const liveSettingsRef = useRef({
+    canvasW,
+    canvasH,
     scrollSpeed,
     bounceHeight,
     ballRadius,
     trailLength,
     playheadRatio,
+    bloomIntensity,
     bgTheme,
     noteColorMode,
     showGridLines,
     showRipples,
+    showParticleBurst,
     ball1Color,
     ball2Color,
     showNoteLabels,
@@ -162,15 +213,19 @@ export default function VisualizerStudio() {
 
   useEffect(() => {
     liveSettingsRef.current = {
+      canvasW,
+      canvasH,
       scrollSpeed,
       bounceHeight,
       ballRadius,
       trailLength,
       playheadRatio,
+      bloomIntensity,
       bgTheme,
       noteColorMode,
       showGridLines,
       showRipples,
+      showParticleBurst,
       ball1Color,
       ball2Color,
       showNoteLabels,
@@ -182,15 +237,19 @@ export default function VisualizerStudio() {
       effectiveDuration,
     };
   }, [
+    canvasW,
+    canvasH,
     scrollSpeed,
     bounceHeight,
     ballRadius,
     trailLength,
     playheadRatio,
+    bloomIntensity,
     bgTheme,
     noteColorMode,
     showGridLines,
     showRipples,
+    showParticleBurst,
     ball1Color,
     ball2Color,
     showNoteLabels,
@@ -219,7 +278,8 @@ export default function VisualizerStudio() {
   useEffect(() => {
     try {
       const dest = Tone.getDestination();
-      dest.volume.value = masterVolume <= 0 ? -Infinity : Tone.gainToDb(masterVolume / 100);
+      dest.volume.value =
+        masterVolume <= 0 ? -Infinity : Tone.gainToDb(masterVolume / 100);
     } catch {
       // Destination initializes after user gesture
     }
@@ -230,7 +290,8 @@ export default function VisualizerStudio() {
     await Tone.start();
 
     const dest = Tone.getDestination();
-    dest.volume.value = masterVolume <= 0 ? -Infinity : Tone.gainToDb(masterVolume / 100);
+    dest.volume.value =
+      masterVolume <= 0 ? -Infinity : Tone.gainToDb(masterVolume / 100);
 
     if (samplerRef.current || fallbackSynthRef.current) return;
 
@@ -367,12 +428,15 @@ export default function VisualizerStudio() {
   }, []);
 
   const applyParsedMidi = useCallback(
-    (midi: Midi, label: string) => {
+    (midi: Midi, label: string, isDemo = false) => {
       stopPlayback();
       const parsed = extractSongFromMidi(midi, label.replace(/\.(mid|midi)$/i, ''));
       if (parsed.tracks.length === 0) {
         setUploadError('No playable MIDI notes were found inside this file.');
         return;
+      }
+      if (!isDemo) {
+        setActiveDemoId(null);
       }
       setUploadError(null);
       setSong(parsed);
@@ -397,10 +461,55 @@ export default function VisualizerStudio() {
       setActiveDemoId(presetId);
       const demo = createDemoMidi(presetId);
       const meta = DEMO_PRESETS.find((p) => p.id === presetId);
-      applyParsedMidi(demo, `${meta?.label ?? demo.name} (Demo)`);
+      applyParsedMidi(demo, `${meta?.label ?? demo.name} (Demo)`, true);
     },
     [applyParsedMidi]
   );
+
+  const resetAllStudio = useCallback(() => {
+    if (isExporting) return;
+    stopPlayback();
+    Tone.getTransport().cancel();
+    if (partRef.current) {
+      partRef.current.dispose();
+      partRef.current = null;
+    }
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+    setSong(null);
+    setActiveDemoId(null);
+    setSourceLabel('No MIDI loaded — drop a .mid file or pick a demo');
+    setUploadError(null);
+    setBall1TrackIndex(0);
+    setBall2TrackIndex(1);
+    setAutoSplitMiddleC(true);
+    setSplitNote(60);
+    setEnableBall2(true);
+    setQuantizeGrid('off');
+    setTempoScale(1.0);
+    setMasterVolume(85);
+    setReverbMix(22);
+    setHookText('GUESS THE SONG');
+    setRevealTitle('');
+    setWatermarkText('');
+    setVisualThemeId('midnight-neon');
+    setBgTheme('navy');
+    setNoteColorMode('pitch');
+    setBall1Color('#FF2E54');
+    setBall2Color('#22D3EE');
+    setScrollSpeed(380);
+    setBounceHeight(1.0);
+    setBallRadius(17);
+    setTrailLength(0.75);
+    setPlayheadRatio(0.34);
+    setBloomIntensity(1.0);
+    setShowNoteLabels(true);
+    setShowGridLines(true);
+    setShowRipples(true);
+    setShowParticleBurst(true);
+    setAspectMode('vertical');
+  }, [isExporting, stopPlayback]);
 
   useEffect(() => {
     rendererRef.current = new ReelCanvasEngine();
@@ -461,31 +570,44 @@ export default function VisualizerStudio() {
         }
       }
 
-      if (canvas && activeScene && activeSong && rendererRef.current) {
+      if (canvas && rendererRef.current) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          rendererRef.current.render(ctx, activeScene, {
-            currentTime: t,
-            deltaTime,
-            songDuration: settings.effectiveDuration,
-            scrollSpeed: settings.scrollSpeed,
-            bounceHeight: settings.bounceHeight,
-            ballRadius: settings.ballRadius,
-            trailLength: settings.trailLength,
-            playheadRatio: settings.playheadRatio,
-            bgTheme: settings.bgTheme,
-            noteColorMode: settings.noteColorMode,
-            showGridLines: settings.showGridLines,
-            showRipples: settings.showRipples,
-            ball1Color: settings.ball1Color,
-            ball2Color: settings.ball2Color,
-            showNoteLabels: settings.showNoteLabels,
-            hookText: settings.hookText,
-            revealTitle: settings.revealTitle,
-            watermarkText: settings.watermarkText,
-            beatTimes: activeScene.beatTimes,
-            isPlaying: settings.isPlaying || settings.isExporting,
-          });
+          if (activeScene && activeSong) {
+            rendererRef.current.render(ctx, activeScene, {
+              currentTime: t,
+              deltaTime,
+              songDuration: settings.effectiveDuration,
+              canvasWidth: settings.canvasW,
+              canvasHeight: settings.canvasH,
+              scrollSpeed: settings.scrollSpeed,
+              bounceHeight: settings.bounceHeight,
+              ballRadius: settings.ballRadius,
+              trailLength: settings.trailLength,
+              playheadRatio: settings.playheadRatio,
+              bloomIntensity: settings.bloomIntensity,
+              bgTheme: settings.bgTheme,
+              noteColorMode: settings.noteColorMode,
+              showGridLines: settings.showGridLines,
+              showRipples: settings.showRipples,
+              showParticleBurst: settings.showParticleBurst,
+              ball1Color: settings.ball1Color,
+              ball2Color: settings.ball2Color,
+              showNoteLabels: settings.showNoteLabels,
+              hookText: settings.hookText,
+              revealTitle: settings.revealTitle,
+              watermarkText: settings.watermarkText,
+              beatTimes: activeScene.beatTimes,
+              isPlaying: settings.isPlaying || settings.isExporting,
+            });
+          } else {
+            rendererRef.current.renderEmpty(
+              ctx,
+              settings.bgTheme,
+              settings.canvasW,
+              settings.canvasH
+            );
+          }
         }
       }
 
@@ -550,7 +672,7 @@ export default function VisualizerStudio() {
   };
 
   const handleSeek = (nextSec: number) => {
-    if (isExporting) return;
+    if (isExporting || !song) return;
     const transport = Tone.getTransport();
     transport.seconds = nextSec;
     samplerRef.current?.releaseAll?.();
@@ -565,6 +687,7 @@ export default function VisualizerStudio() {
     setBallRadius(17);
     setTrailLength(0.75);
     setPlayheadRatio(0.34);
+    setBloomIntensity(1.0);
   };
 
   const startReelExport = async () => {
@@ -657,10 +780,19 @@ export default function VisualizerStudio() {
     URL.revokeObjectURL(url);
   };
 
+  const hideNonEssentialControls =
+    uiLayout === 'minimalist' && !isPanelInteracting && !isDragging;
+
   return (
-    <div className="min-h-screen lg:h-screen flex flex-col bg-[#0B0F17] text-slate-100 lg:overflow-hidden">
-      {/* Top Bar Contract: Brand wordmark — unboxed metadata — 1 primary utility action */}
-      <header className="h-14 shrink-0 px-6 border-b border-white/[0.08] flex items-center justify-between gap-8 bg-[#0D121C]">
+    <div
+      className="min-h-screen lg:h-screen flex flex-col text-slate-100 lg:overflow-hidden transition-colors duration-200"
+      style={{ backgroundColor: activeThemePreset.uiSurfaceBg }}
+    >
+      {/* Top Bar Contract: Brand wordmark — unboxed metadata — layout & export actions */}
+      <header
+        className="h-14 shrink-0 px-6 border-b border-white/[0.08] flex items-center justify-between gap-6 transition-colors duration-200"
+        style={{ backgroundColor: activeThemePreset.uiPanelBg }}
+      >
         <span
           className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
           style={{ fontFamily: 'var(--font-display), sans-serif' }}
@@ -670,7 +802,7 @@ export default function VisualizerStudio() {
 
         <div className="hidden md:flex items-center gap-3 text-xs text-slate-400 truncate font-mono tabular-nums">
           <span className="text-slate-200 truncate max-w-[200px]">
-            {song?.title ?? 'Loading...'}
+            {song ? song.title : 'No MIDI Loaded'}
           </span>
           <span aria-hidden="true">·</span>
           <span>
@@ -679,27 +811,72 @@ export default function VisualizerStudio() {
           <span aria-hidden="true">·</span>
           <span>{formatClock(effectiveDuration)}</span>
           <span aria-hidden="true">·</span>
-          <span>1080×1920</span>
+          <span>
+            {canvasW}×{canvasH}
+          </span>
           <span aria-hidden="true">·</span>
           <span>{audioEngineLabel}</span>
         </div>
 
-        <button
-          type="button"
-          onClick={downloadStandaloneHtml}
-          className="px-3.5 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Download index.html</span>
-        </button>
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() =>
+              setUiLayout((prev) => (prev === 'default' ? 'minimalist' : 'default'))
+            }
+            className="px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+          >
+            {uiLayout === 'default' ? (
+              <>
+                <EyeOff className="w-3.5 h-3.5" />
+                <span>Minimalist UI</span>
+              </>
+            ) : (
+              <>
+                <Eye className="w-3.5 h-3.5" />
+                <span>Default UI</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={downloadStandaloneHtml}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Download index.html</span>
+          </button>
+        </div>
       </header>
 
       {/* Main Studio Workspace */}
-      <main className="flex-1 grid grid-cols-1 lg:grid-cols-[440px_1fr] min-h-0">
+      <main
+        className={`flex-1 grid grid-cols-1 min-h-0 transition-all duration-200 ${
+          hideNonEssentialControls
+            ? 'lg:grid-cols-[300px_1fr]'
+            : 'lg:grid-cols-[440px_1fr]'
+        }`}
+      >
         {/* Left Control Panel */}
-        <aside className="bg-[#111722] border-b lg:border-b-0 lg:border-r border-white/[0.08] flex flex-col min-h-0">
-          {/* Segmented Tab Switcher */}
-          <div className="px-5 pt-4 pb-3 border-b border-white/[0.07] shrink-0">
+        <aside
+          onMouseEnter={() => setIsPanelInteracting(true)}
+          onMouseLeave={() => setIsPanelInteracting(false)}
+          onFocus={() => setIsPanelInteracting(true)}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsPanelInteracting(false);
+            }
+          }}
+          className="border-b lg:border-b-0 lg:border-r border-white/[0.08] flex flex-col min-h-0 transition-colors duration-200"
+          style={{ backgroundColor: activeThemePreset.uiPanelBg }}
+        >
+          {/* Segmented Tab Switcher (hidden cleanly in Minimalist mode until hovered/focused) */}
+          <div
+            className={`px-5 pt-4 pb-3 border-b border-white/[0.07] shrink-0 ${
+              hideNonEssentialControls ? 'hidden' : 'block'
+            }`}
+          >
             <div className="grid grid-cols-3 gap-1 p-1 bg-[#0B0F17] rounded-lg border border-white/[0.06]">
               <button
                 type="button"
@@ -740,8 +917,42 @@ export default function VisualizerStudio() {
             </div>
           </div>
 
-          {/* Scrollable Tab Body */}
-          <div className="flex-1 overflow-y-auto studio-scroll p-5 flex flex-col gap-5">
+          {/* Scrollable Tab Body (aside > div:nth-of-type(2) — Focus Selector 4) */}
+          <div
+            className={`flex-1 overflow-y-auto studio-scroll p-5 flex-col gap-5 ${
+              hideNonEssentialControls ? 'hidden' : 'flex'
+            }`}
+          >
+            {/* Always-Accessible Visual Themes Dropdown inside side panel container */}
+            <div className="flex flex-col gap-1.5 pb-4 border-b border-white/[0.07]">
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="visualThemesSelect"
+                  className="text-xs font-semibold text-slate-200 flex items-center gap-1.5"
+                >
+                  <Palette className="w-3.5 h-3.5 text-slate-300" />
+                  <span>Visual Themes</span>
+                </label>
+                <span className="text-[11px] text-slate-400 truncate max-w-[185px]">
+                  {activeThemePreset.subtitle}
+                </span>
+              </div>
+              <select
+                id="visualThemesSelect"
+                value={visualThemeId}
+                onChange={(e) =>
+                  applyVisualThemePreset(e.target.value as VisualThemePresetId)
+                }
+                className="w-full bg-[#0B0F17] border border-white/[0.12] rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-500"
+              >
+                {VISUAL_THEME_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             {activeTab === 'source' && (
               <>
                 {/* MIDI Upload & Built-in Demo Presets */}
@@ -822,7 +1033,7 @@ export default function VisualizerStudio() {
                           onClick={() => loadDemoPreset(preset.id)}
                           className={`w-full text-left px-3 py-2 rounded-lg border text-xs transition-colors flex items-center justify-between disabled:opacity-45 ${
                             activeDemoId === preset.id && sourceLabel.includes('(Demo)')
-                              ? 'bg-rose-500/15 border-rose-500/40 text-white'
+                              ? 'bg-white/[0.1] border-white/30 text-white'
                               : 'bg-[#0B0F17] border-white/[0.08] text-slate-300 hover:border-white/20'
                           }`}
                         >
@@ -858,16 +1069,20 @@ export default function VisualizerStudio() {
                     <span className="text-xs text-slate-400">Ball 1 (Top / Melody)</span>
                     <select
                       value={ball1TrackIndex}
-                      disabled={isExporting}
+                      disabled={isExporting || !song}
                       onChange={(e) => setBall1TrackIndex(Number(e.target.value))}
-                      className="w-full bg-[#0B0F17] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                      className="w-full bg-[#0B0F17] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-slate-100 disabled:opacity-45 focus:outline-none focus:ring-2 focus:ring-rose-500"
                     >
-                      {song?.tracks.map((tr) => (
-                        <option key={`b1-${tr.index}`} value={tr.index}>
-                          {tr.name} ({tr.noteCount} notes · {midiNumberToFullName(tr.minMidi)}–
-                          {midiNumberToFullName(tr.maxMidi)})
-                        </option>
-                      ))}
+                      {song ? (
+                        song.tracks.map((tr) => (
+                          <option key={`b1-${tr.index}`} value={tr.index}>
+                            {tr.name} ({tr.noteCount} notes · {midiNumberToFullName(tr.minMidi)}–
+                            {midiNumberToFullName(tr.maxMidi)})
+                          </option>
+                        ))
+                      ) : (
+                        <option value={0}>No MIDI loaded</option>
+                      )}
                     </select>
                   </label>
 
@@ -875,16 +1090,20 @@ export default function VisualizerStudio() {
                     <span className="text-xs text-slate-400">Ball 2 (Bottom / Bass)</span>
                     <select
                       value={ball2TrackIndex}
-                      disabled={isExporting || !enableBall2}
+                      disabled={isExporting || !enableBall2 || !song}
                       onChange={(e) => setBall2TrackIndex(Number(e.target.value))}
                       className="w-full bg-[#0B0F17] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-slate-100 disabled:opacity-45 focus:outline-none focus:ring-2 focus:ring-rose-500"
                     >
-                      {song?.tracks.map((tr) => (
-                        <option key={`b2-${tr.index}`} value={tr.index}>
-                          {tr.name} ({tr.noteCount} notes · {midiNumberToFullName(tr.minMidi)}–
-                          {midiNumberToFullName(tr.maxMidi)})
-                        </option>
-                      ))}
+                      {song ? (
+                        song.tracks.map((tr) => (
+                          <option key={`b2-${tr.index}`} value={tr.index}>
+                            {tr.name} ({tr.noteCount} notes · {midiNumberToFullName(tr.minMidi)}–
+                            {midiNumberToFullName(tr.maxMidi)})
+                          </option>
+                        ))
+                      ) : (
+                        <option value={0}>No MIDI loaded</option>
+                      )}
                     </select>
                   </label>
 
@@ -955,7 +1174,7 @@ export default function VisualizerStudio() {
                           onClick={() => setQuantizeGrid(q.id)}
                           className={`py-1.5 px-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-45 ${
                             quantizeGrid === q.id
-                              ? 'border-rose-500/60 bg-rose-500/10 text-white'
+                              ? 'border-white/35 bg-white/[0.1] text-white'
                               : 'border-white/[0.08] bg-[#0B0F17] text-slate-300 hover:border-white/20'
                           }`}
                         >
@@ -1045,7 +1264,7 @@ export default function VisualizerStudio() {
                     className="text-sm font-semibold text-slate-100"
                     style={{ fontFamily: 'var(--font-display), sans-serif' }}
                   >
-                    Physics & Camera Framing
+                    Physics, Glow & Camera Framing
                   </h2>
                   <button
                     type="button"
@@ -1145,6 +1364,36 @@ export default function VisualizerStudio() {
                     className="studio-slider w-full"
                   />
                 </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-400">Bloom Intensity</span>
+                    <span className="font-mono tabular-nums text-slate-200">
+                      {Math.round(bloomIntensity * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    value={bloomIntensity}
+                    onChange={(e) => setBloomIntensity(Number(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2.5 cursor-pointer select-none pt-1">
+                  <input
+                    type="checkbox"
+                    checked={showParticleBurst}
+                    onChange={(e) => setShowParticleBurst(e.target.checked)}
+                    className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                  />
+                  <span className="text-xs text-slate-300">
+                    Impact Particle Burst
+                  </span>
+                </label>
               </section>
             )}
 
@@ -1155,11 +1404,11 @@ export default function VisualizerStudio() {
                     className="text-sm font-semibold text-slate-100"
                     style={{ fontFamily: 'var(--font-display), sans-serif' }}
                   >
-                    Theme & Note Palette
+                    Theme, Glow & Note Palette
                   </h2>
 
                   <div className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Background Theme</span>
+                    <span className="text-xs text-slate-400">Background Gradient</span>
                     <div className="grid grid-cols-2 gap-1.5">
                       {(Object.keys(BG_THEMES) as BgThemeId[]).map((id) => (
                         <button
@@ -1168,7 +1417,7 @@ export default function VisualizerStudio() {
                           onClick={() => setBgTheme(id)}
                           className={`px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors flex items-center gap-2 ${
                             bgTheme === id
-                              ? 'border-rose-500/60 bg-rose-500/10 text-white'
+                              ? 'border-white/35 bg-white/[0.1] text-white'
                               : 'border-white/[0.08] bg-[#0B0F17] text-slate-300 hover:border-white/20'
                           }`}
                         >
@@ -1188,8 +1437,10 @@ export default function VisualizerStudio() {
                       {(
                         [
                           { id: 'pitch', label: 'Pitch Class' },
+                          { id: 'sunset', label: 'Sunset' },
+                          { id: 'mono', label: 'Mono' },
+                          { id: 'ice', label: 'Aurora' },
                           { id: 'ball', label: 'Match Balls' },
-                          { id: 'ice', label: 'Arctic Ice' },
                         ] as { id: NoteColorMode; label: string }[]
                       ).map((mode) => (
                         <button
@@ -1198,7 +1449,7 @@ export default function VisualizerStudio() {
                           onClick={() => setNoteColorMode(mode.id)}
                           className={`py-2 px-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
                             noteColorMode === mode.id
-                              ? 'border-rose-500/60 bg-rose-500/10 text-white'
+                              ? 'border-white/35 bg-white/[0.1] text-white'
                               : 'border-white/[0.08] bg-[#0B0F17] text-slate-300 hover:border-white/20'
                           }`}
                         >
@@ -1264,7 +1515,37 @@ export default function VisualizerStudio() {
                     </div>
                   </div>
 
+                  <div className="flex flex-col gap-1.5 pt-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400">Bloom Intensity</span>
+                      <span className="font-mono tabular-nums text-slate-200">
+                        {Math.round(bloomIntensity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      value={bloomIntensity}
+                      onChange={(e) => setBloomIntensity(Number(e.target.value))}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
                   <div className="flex flex-col gap-2 pt-1">
+                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={showParticleBurst}
+                        onChange={(e) => setShowParticleBurst(e.target.checked)}
+                        className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                      />
+                      <span className="text-xs text-slate-300">
+                        Impact Particle Burst
+                      </span>
+                    </label>
+
                     <label className="flex items-center gap-2.5 cursor-pointer select-none">
                       <input
                         type="checkbox"
@@ -1347,6 +1628,22 @@ export default function VisualizerStudio() {
             )}
           </div>
 
+          {/* Minimalist Mode Hover Hint */}
+          {hideNonEssentialControls && (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3">
+              <p className="text-xs text-slate-400">
+                Minimalist mode active — hover or focus here to reveal studio controls.
+              </p>
+              <button
+                type="button"
+                onClick={() => setIsPanelInteracting(true)}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08]"
+              >
+                Show Controls
+              </button>
+            </div>
+          )}
+
           {/* Pinned Playback & Export Dock */}
           <div className="shrink-0 p-5 border-t border-white/[0.08] bg-[#0E141F] flex flex-col gap-3">
             <div className="flex flex-col gap-1.5">
@@ -1359,10 +1656,10 @@ export default function VisualizerStudio() {
               <input
                 type="range"
                 min={0}
-                max={effectiveDuration}
+                max={Math.max(1, effectiveDuration)}
                 step={0.01}
                 value={Math.min(effectiveDuration, currentTime)}
-                disabled={isExporting}
+                disabled={isExporting || !song}
                 onChange={(e) => handleSeek(Number(e.target.value))}
                 className="studio-slider w-full"
               />
@@ -1373,7 +1670,12 @@ export default function VisualizerStudio() {
                 type="button"
                 onClick={togglePlayPause}
                 disabled={isExporting || !song}
-                className="flex-1 py-2.5 px-4 rounded-lg text-xs font-semibold text-white bg-rose-600 hover:bg-rose-500 transition-colors flex items-center justify-center gap-2 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                className="flex-1 py-2.5 px-4 rounded-lg text-xs font-semibold text-white transition-colors flex items-center justify-center gap-2 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                style={{
+                  backgroundColor: activeThemePreset.uiAccentHex,
+                  color:
+                    activeThemePreset.id === 'monochrome-studio' ? '#090D16' : '#FFFFFF',
+                }}
               >
                 {isPlaying ? (
                   <>
@@ -1391,7 +1693,7 @@ export default function VisualizerStudio() {
               <button
                 type="button"
                 onClick={stopPlayback}
-                disabled={isExporting}
+                disabled={isExporting || !song}
                 className="py-2.5 px-4 rounded-lg text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] transition-colors flex items-center justify-center gap-2 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
@@ -1400,15 +1702,27 @@ export default function VisualizerStudio() {
             </div>
 
             {!isExporting ? (
-              <button
-                type="button"
-                onClick={startReelExport}
-                disabled={!song}
-                className="w-full py-2.5 px-4 rounded-lg text-xs font-semibold text-slate-950 bg-slate-100 hover:bg-white transition-colors flex items-center justify-center gap-2 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-              >
-                <Film className="w-4 h-4" />
-                <span>Export & Record Reel Video</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={startReelExport}
+                  disabled={!song}
+                  className="flex-1 py-2.5 px-3 rounded-lg text-xs font-semibold text-slate-950 bg-slate-100 hover:bg-white transition-colors flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  <Film className="w-4 h-4 shrink-0" />
+                  <span>Export & Record Reel Video</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={resetAllStudio}
+                  disabled={isExporting}
+                  title="Clear MIDI and reset studio to defaults"
+                  className="py-2.5 px-3 rounded-lg text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-rose-500/20 hover:text-rose-200 border border-white/[0.08] hover:border-rose-500/40 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Reset All</span>
+                </button>
+              </div>
             ) : (
               <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 flex flex-col gap-2">
                 <div className="flex items-center justify-between text-xs">
@@ -1436,23 +1750,74 @@ export default function VisualizerStudio() {
           </div>
         </aside>
 
-        {/* Right 9:16 Phone-Frame Preview Stage */}
-        <section className="relative flex flex-col items-center justify-center p-4 lg:p-6 min-h-0 bg-[#0B0F17]">
+        {/* Right Preview Stage (main > section:nth-of-type(1) — Focus Selector 1) */}
+        <section
+          className="relative flex flex-col items-center justify-between p-4 lg:p-6 min-h-0 transition-colors duration-200"
+          style={{ backgroundColor: activeThemePreset.uiSurfaceBg }}
+        >
+          {/* Section Header with Classic Vertical Reel (9:16) vs Landscape Cinematic (16:9) View Toggle */}
+          <header className="w-full max-w-[980px] flex items-center justify-between gap-4 pb-3 shrink-0">
+            <div className="flex items-center gap-2.5 text-xs text-slate-400 font-mono tabular-nums">
+              <span className="text-slate-200 font-sans font-medium">
+                {aspectMode === 'vertical'
+                  ? 'Classic Vertical Reel'
+                  : 'Landscape Cinematic'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {aspectMode === 'vertical' ? '9:16 (1080×1920)' : '16:9 (1920×1080)'}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() =>
+                setAspectMode((prev) =>
+                  prev === 'vertical' ? 'landscape' : 'vertical'
+                )
+              }
+              className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+            >
+              {aspectMode === 'vertical' ? (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Switch to Landscape Cinematic (16:9)</span>
+                </>
+              ) : (
+                <>
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>Switch to Classic Vertical Reel (9:16)</span>
+                </>
+              )}
+            </button>
+          </header>
+
           {isExporting && (
-            <div className="mb-3 px-4 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-200 flex items-center gap-2">
+            <div className="mb-2 px-4 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-200 flex items-center gap-2 shrink-0">
               <Film className="w-3.5 h-3.5 text-rose-400" />
               <span>
-                Recording 1080×1920 Reel at 60 FPS — keep this tab open until download starts
+                Recording {canvasW}×{canvasH} at 60 FPS — keep this tab open until download starts
               </span>
             </div>
           )}
 
-          <div className="h-[72vh] lg:h-[calc(100vh-112px)] max-h-[860px] aspect-[9/16] rounded-[30px] p-2.5 bg-[#050811] border border-white/[0.12] shadow-2xl flex items-center justify-center">
+          {/* Frame Container (section:nth-of-type(1) > div:nth-of-type(1) — Focus Selector 3) */}
+          <div
+            className={`my-auto bg-[#050811] border border-white/[0.12] shadow-2xl flex items-center justify-center transition-all duration-200 ${
+              aspectMode === 'vertical'
+                ? 'h-[68vh] lg:h-[calc(100vh-148px)] max-h-[820px] aspect-[9/16] rounded-[30px] p-2.5'
+                : 'w-full max-w-[960px] max-h-[calc(100vh-156px)] aspect-video rounded-[22px] p-2.5'
+            }`}
+          >
+            {/* Canvas (section:nth-of-type(1) > div:nth-of-type(1) > canvas:nth-of-type(1) — Focus Selector 2) */}
             <canvas
               ref={canvasRef}
-              width={CANVAS_WIDTH}
-              height={CANVAS_HEIGHT}
-              className="w-full h-full rounded-[22px] block bg-[#08101E]"
+              width={canvasW}
+              height={canvasH}
+              className={`w-full h-full block bg-[#08101E] ${
+                aspectMode === 'vertical' ? 'rounded-[22px]' : 'rounded-[14px]'
+              }`}
             />
           </div>
         </section>
