@@ -4,6 +4,83 @@ export const CANVAS_WIDTH = 1080;
 export const CANVAS_HEIGHT = 1920;
 export const PLAYHEAD_X = Math.round(CANVAS_WIDTH * 0.34); // 367px
 
+export type ExportProfileId =
+  | 'reels-shorts'
+  | 'ig-portrait'
+  | 'square-feed'
+  | 'youtube-hd'
+  | 'web-720p';
+
+export interface ExportProfile {
+  id: ExportProfileId;
+  label: string;
+  platform: string;
+  ratioLabel: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateBps: number;
+  aspectClass: string;
+}
+
+export const EXPORT_PROFILES: ExportProfile[] = [
+  {
+    id: 'reels-shorts',
+    label: 'TikTok / Reels / Shorts',
+    platform: 'Vertical 9:16',
+    ratioLabel: '9:16',
+    width: 1080,
+    height: 1920,
+    fps: 60,
+    bitrateBps: 12_000_000,
+    aspectClass: 'h-[58vh] lg:h-[calc(100vh-225px)] max-h-[760px] aspect-[9/16]',
+  },
+  {
+    id: 'ig-portrait',
+    label: 'Instagram Feed Portrait',
+    platform: 'Portrait 4:5',
+    ratioLabel: '4:5',
+    width: 1080,
+    height: 1350,
+    fps: 60,
+    bitrateBps: 10_000_000,
+    aspectClass: 'h-[58vh] lg:h-[calc(100vh-225px)] max-h-[720px] aspect-[4/5]',
+  },
+  {
+    id: 'square-feed',
+    label: 'Square Post (IG / X)',
+    platform: 'Square 1:1',
+    ratioLabel: '1:1',
+    width: 1080,
+    height: 1080,
+    fps: 60,
+    bitrateBps: 10_000_000,
+    aspectClass: 'h-[54vh] lg:h-[calc(100vh-235px)] max-h-[680px] aspect-square',
+  },
+  {
+    id: 'youtube-hd',
+    label: 'YouTube HD Landscape',
+    platform: 'Cinema 16:9',
+    ratioLabel: '16:9',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    bitrateBps: 15_000_000,
+    aspectClass: 'w-full max-w-[880px] max-h-[calc(100vh-235px)] aspect-video',
+  },
+  {
+    id: 'web-720p',
+    label: 'X / Fast Web (720p)',
+    platform: 'Fast 16:9',
+    ratioLabel: '16:9',
+    width: 1280,
+    height: 720,
+    fps: 30,
+    bitrateBps: 6_000_000,
+    aspectClass: 'w-full max-w-[840px] max-h-[calc(100vh-235px)] aspect-video',
+  },
+];
+
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
 // Curated 5-hue pitch-class palette (Cyan, Yellow, Green, Purple, Pink)
@@ -466,16 +543,15 @@ export function buildPreparedScene(
     maxMidi = Math.min(127, maxMidi + 1);
   }
 
-  const isLandscape = canvasHeight < 1400;
-  const yTopPad = isLandscape ? 165 : 280; // Generous headroom for Hook Text & high bounce arcs
-  const yBottomPad = canvasHeight - (isLandscape ? 115 : 190);
+  const yTopPad = Math.round(canvasHeight * 0.145);
+  const yBottomPad = canvasHeight - Math.round(canvasHeight * 0.1);
   const usableHeight = yBottomPad - yTopPad;
   const pitchSpan = Math.max(1, maxMidi - minMidi);
 
   const semitoneStep = usableHeight / pitchSpan;
-  const barHeight = isLandscape
-    ? Math.round(Math.max(12, Math.min(24, semitoneStep * 0.78)))
-    : Math.round(Math.max(18, Math.min(34, semitoneStep * 0.78)));
+  const maxBarH = canvasHeight >= 1600 ? 34 : canvasHeight >= 1200 ? 28 : 24;
+  const minBarH = canvasHeight >= 1600 ? 18 : 12;
+  const barHeight = Math.round(Math.max(minBarH, Math.min(maxBarH, semitoneStep * 0.78)));
 
   const midiToY = (midi: number) => {
     const normalized = (midi - minMidi) / pitchSpan;

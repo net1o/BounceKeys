@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Midi } from '@tonejs/midi';
 import * as Tone from 'tone';
 import {
+  ArrowRight,
+  AudioLines,
   Download,
   Eye,
   EyeOff,
@@ -22,8 +24,8 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  CANVAS_HEIGHT,
-  CANVAS_WIDTH,
+  EXPORT_PROFILES,
+  ExportProfileId,
   DEMO_PRESETS,
   DemoPresetId,
   ParsedSong,
@@ -34,6 +36,12 @@ import {
   midiNumberToFullName,
 } from '@/lib/midi-engine';
 import {
+  AudioDetectionMode,
+  AudioToMidiResult,
+  ConverterQuantize,
+  convertAudioBufferToMidi,
+} from '@/lib/audio-to-midi';
+import {
   BG_THEMES,
   BgThemeId,
   NoteColorMode,
@@ -43,9 +51,8 @@ import {
 } from '@/lib/canvas-renderer';
 import { generateStandaloneHtml } from '@/lib/standalone-html';
 
-type StudioTab = 'source' | 'physics' | 'visuals';
+type StudioTab = 'source' | 'convert' | 'physics' | 'visuals';
 type StudioUiLayout = 'default' | 'minimalist';
-type CanvasAspectMode = 'vertical' | 'landscape';
 
 const BALL1_PRESETS = ['#FF2E54', '#FB7185', '#F8FAFC', '#34D399'];
 const BALL2_PRESETS = ['#22D3EE', '#FBBF24', '#94A3B8', '#67E8F9'];
@@ -58,14 +65,22 @@ function formatClock(seconds: number): string {
 }
 
 export default function VisualizerStudio() {
-  // Active Sidebar Tab & Studio Layout / Aspect Mode
+  // Active Sidebar Tab & Studio Layout / Social Export Profile
   const [activeTab, setActiveTab] = useState<StudioTab>('source');
   const [uiLayout, setUiLayout] = useState<StudioUiLayout>('default');
   const [isPanelInteracting, setIsPanelInteracting] = useState<boolean>(false);
-  const [aspectMode, setAspectMode] = useState<CanvasAspectMode>('vertical');
+  const [exportProfileId, setExportProfileId] =
+    useState<ExportProfileId>('reels-shorts');
 
-  const canvasW = aspectMode === 'vertical' ? CANVAS_WIDTH : 1920;
-  const canvasH = aspectMode === 'vertical' ? CANVAS_HEIGHT : 1080;
+  const activeExportProfile = useMemo(
+    () =>
+      EXPORT_PROFILES.find((p) => p.id === exportProfileId) ??
+      EXPORT_PROFILES[0],
+    [exportProfileId]
+  );
+
+  const canvasW = activeExportProfile.width;
+  const canvasH = activeExportProfile.height;
 
   // Song & Track state (lazily initialized with built-in 2-hand demo melody)
   const [initialDemo] = useState<ParsedSong>(() =>
@@ -124,10 +139,36 @@ export default function VisualizerStudio() {
   const [exportProgress, setExportProgress] = useState<number>(0);
   const [exportMessage, setExportMessage] = useState<string>('');
 
+  // MP3 / Audio-to-MIDI Converter State
+  const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [audioMeta, setAudioMeta] = useState<{
+    duration: number;
+    sampleRate: number;
+    channels: number;
+  } | null>(null);
+  const [audioPreviewUrl, setAudioPreviewUrl] = useState<string | null>(null);
+  const [isAudioDragging, setIsAudioDragging] = useState<boolean>(false);
+  const [convertMode, setConvertMode] =
+    useState<AudioDetectionMode>('polyphonic');
+  const [convertSensitivity, setConvertSensitivity] = useState<number>(0.58);
+  const [convertMinNoteMs, setConvertMinNoteMs] = useState<number>(75);
+  const [convertQuantize, setConvertQuantize] =
+    useState<ConverterQuantize>('1/16');
+  const [autoLinkToStudio, setAutoLinkToStudio] = useState<boolean>(true);
+  const [isConvertingAudio, setIsConvertingAudio] = useState<boolean>(false);
+  const [convertProgress, setConvertProgress] = useState<number>(0);
+  const [convertStage, setConvertStage] = useState<string>('');
+  const [convertError, setConvertError] = useState<string | null>(null);
+  const [convertResult, setConvertResult] = useState<AudioToMidiResult | null>(
+    null
+  );
+
   // DOM & Engine refs
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const rendererRef = useRef<ReelCanvasEngine | null>(null);
+  const decodedAudioBufferRef = useRef<AudioBuffer | null>(null);
 
   // Tone.js refs
   const samplerRef = useRef<Tone.Sampler | null>(null);
@@ -508,8 +549,25 @@ export default function VisualizerStudio() {
     setShowGridLines(true);
     setShowRipples(true);
     setShowParticleBurst(true);
-    setAspectMode('vertical');
-  }, [isExporting, stopPlayback]);
+    setExportProfileId('reels-shorts');
+    setAudioFile(null);
+    setAudioMeta(null);
+    setConvertResult(null);
+    setConvertError(null);
+    decodedAudioBufferRef.current = null;
+    if (audioPreviewUrl) {
+      URL.revokeObjectURL(audioPreviewUrl);
+      setAudioPreviewUrl(null);
+    }
+  }, [audioPreviewUrl, isExporting, stopPlayback]);
+
+  useEffect(() => {
+    return () => {
+      if (audioPreviewUrl) {
+        URL.revokeObjectURL(audioPreviewUrl);
+      }
+    };
+  }, [audioPreviewUrl]);
 
   useEffect(() => {
     rendererRef.current = new ReelCanvasEngine();
@@ -690,6 +748,113 @@ export default function VisualizerStudio() {
     setBloomIntensity(1.0);
   };
 
+  const handleAudioFileUpload = async (file: File) => {
+    if (!/\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(file.name)) {
+      setConvertError(
+        'Please choose an audio file (.mp3, .wav, .m4a, .ogg, .flac).'
+      );
+      return;
+    }
+    setConvertError(null);
+    setConvertResult(null);
+    setAudioFile(file);
+    setConvertStage('Decoding audio file...');
+    setConvertProgress(0);
+
+    try {
+      const buf = await file.arrayBuffer();
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      const tempCtx = new AudioCtx();
+      const decoded = await tempCtx.decodeAudioData(buf);
+      await tempCtx.close();
+
+      decodedAudioBufferRef.current = decoded;
+      setAudioMeta({
+        duration: decoded.duration,
+        sampleRate: decoded.sampleRate,
+        channels: decoded.numberOfChannels,
+      });
+
+      if (audioPreviewUrl) URL.revokeObjectURL(audioPreviewUrl);
+      setAudioPreviewUrl(URL.createObjectURL(file));
+      setConvertStage('Ready to convert');
+    } catch {
+      decodedAudioBufferRef.current = null;
+      setAudioMeta(null);
+      setConvertError(
+        'Could not decode this audio file. Try a standard MP3 or WAV.'
+      );
+    }
+  };
+
+  const runMp3ToMidiConversion = async () => {
+    const buffer = decodedAudioBufferRef.current;
+    if (!buffer || !audioFile || isConvertingAudio) return;
+
+    setIsConvertingAudio(true);
+    setConvertError(null);
+    setConvertProgress(2);
+    setConvertStage('Starting pitch analysis...');
+
+    try {
+      const cleanTitle = audioFile.name.replace(/\.[^.]+$/, '');
+      const result = await convertAudioBufferToMidi(
+        buffer,
+        {
+          title: cleanTitle,
+          mode: convertMode,
+          sensitivity: convertSensitivity,
+          minNoteDurationSec: convertMinNoteMs / 1000,
+          quantize: convertQuantize,
+          splitNote,
+        },
+        (pct, stage) => {
+          setConvertProgress(pct);
+          setConvertStage(stage);
+        }
+      );
+
+      if (result.noteCount === 0) {
+        setConvertError(
+          'No clear pitched notes detected. Try raising Sensitivity or switching to Solo Melody.'
+        );
+        setConvertResult(null);
+      } else {
+        setConvertResult(result);
+        if (autoLinkToStudio) {
+          applyParsedMidi(result.midi, `${cleanTitle}.mid (Converted)`);
+        }
+      }
+    } catch {
+      setConvertError('Audio-to-MIDI conversion failed on this file.');
+    } finally {
+      setIsConvertingAudio(false);
+    }
+  };
+
+  const linkConvertedMidiToApp = () => {
+    if (!convertResult || !audioFile) return;
+    const cleanTitle = audioFile.name.replace(/\.[^.]+$/, '');
+    applyParsedMidi(convertResult.midi, `${cleanTitle}.mid (Converted)`);
+  };
+
+  const downloadConvertedMidi = () => {
+    if (!convertResult || !audioFile) return;
+    const cleanTitle = audioFile.name.replace(/\.[^.]+$/, '');
+    const copy = new Uint8Array(convertResult.bytes.byteLength);
+    copy.set(convertResult.bytes);
+    const blob = new Blob([copy.buffer], { type: 'audio/midi' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${cleanTitle}.mid`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const startReelExport = async () => {
     if (!song || !canvasRef.current || isExporting) return;
     await ensureAudioEngine();
@@ -702,7 +867,7 @@ export default function VisualizerStudio() {
       Tone.getDestination().connect(mediaDestRef.current);
     }
 
-    const canvasStream = canvas.captureStream(60);
+    const canvasStream = canvas.captureStream(activeExportProfile.fps);
     const combinedStream = new MediaStream([
       ...canvasStream.getVideoTracks(),
       ...mediaDestRef.current.stream.getAudioTracks(),
@@ -723,7 +888,7 @@ export default function VisualizerStudio() {
 
     const recorder = new MediaRecorder(combinedStream, {
       mimeType,
-      videoBitsPerSecond: 12_000_000,
+      videoBitsPerSecond: activeExportProfile.bitrateBps,
     });
     mediaRecorderRef.current = recorder;
 
@@ -737,7 +902,11 @@ export default function VisualizerStudio() {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `reel-video.${ext}`;
+        const slug = (song.title || 'bouncekeys')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '');
+        a.download = `${slug || 'bouncekeys'}-${activeExportProfile.id}.${ext}`;
         a.click();
         URL.revokeObjectURL(url);
       }
@@ -749,7 +918,7 @@ export default function VisualizerStudio() {
 
     setIsExporting(true);
     setExportProgress(0);
-    setExportMessage('Starting 60 FPS capture...');
+    setExportMessage(`Starting ${activeExportProfile.fps} FPS capture...`);
 
     const transport = Tone.getTransport();
     transport.seconds = 0;
@@ -784,47 +953,33 @@ export default function VisualizerStudio() {
     uiLayout === 'minimalist' && !isPanelInteracting && !isDragging;
 
   return (
-    <div
-      className="min-h-screen lg:h-screen flex flex-col text-slate-100 lg:overflow-hidden transition-colors duration-200"
-      style={{ backgroundColor: activeThemePreset.uiSurfaceBg }}
-    >
-      {/* Top Bar Contract: Brand wordmark — unboxed metadata — layout & export actions */}
-      <header
-        className="h-14 shrink-0 px-6 border-b border-white/[0.08] flex items-center justify-between gap-6 transition-colors duration-200"
-        style={{ backgroundColor: activeThemePreset.uiPanelBg }}
-      >
+    <div className="min-h-screen lg:h-screen flex flex-col bg-[#0c0c0e] text-[#eeeee2] lg:overflow-hidden">
+      {/* Top Bar (.nav-bar) */}
+      <header className="h-12 shrink-0 px-4 border-b-2 border-[#eeeee2] bg-[#0c0c0e] flex items-center justify-between gap-6">
         <span
-          className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          className="text-base sm:text-lg font-extrabold uppercase tracking-tight text-[#eeeee2] whitespace-nowrap shrink-0"
           style={{ fontFamily: 'var(--font-display), sans-serif' }}
         >
           BounceKeys
         </span>
 
-        <div className="hidden md:flex items-center gap-3 text-xs text-slate-400 truncate font-mono tabular-nums">
-          <span className="text-slate-200 truncate max-w-[200px]">
+        <div className="hidden lg:flex items-center gap-8 text-[11px] font-mono uppercase tracking-[0.14em] text-[#eeeee2]/55 tabular-nums truncate">
+          <span className="whitespace-nowrap">
+            {song ? `${Math.round(song.bpm * tempoScale)} BPM` : '-- BPM'} / {canvasW}×{canvasH} /{' '}
+            {audioEngineLabel}
+          </span>
+          <span className="text-[#eeeee2]/85 truncate max-w-[240px]">
             {song ? song.title : 'No MIDI Loaded'}
           </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {song ? `${Math.round(song.bpm * tempoScale)} BPM` : '-- BPM'}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>{formatClock(effectiveDuration)}</span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {canvasW}×{canvasH}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>{audioEngineLabel}</span>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() =>
               setUiLayout((prev) => (prev === 'default' ? 'minimalist' : 'default'))
             }
-            className="px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+            className="px-3 py-1.5 text-[11px] font-mono uppercase tracking-wider text-[#eeeee2] bg-transparent hover:border-[#00ff66] hover:text-[#00ff66] border border-[#eeeee2]/20 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66]"
           >
             {uiLayout === 'default' ? (
               <>
@@ -842,7 +997,7 @@ export default function VisualizerStudio() {
           <button
             type="button"
             onClick={downloadStandaloneHtml}
-            className="px-3.5 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+            className="px-3 py-1.5 text-[11px] font-mono uppercase tracking-wider text-[#eeeee2] bg-transparent hover:border-[#00ff66] hover:text-[#00ff66] border border-[#eeeee2]/20 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66]"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Download index.html</span>
@@ -850,15 +1005,172 @@ export default function VisualizerStudio() {
         </div>
       </header>
 
-      {/* Main Studio Workspace */}
+      {/* Main 3-Column Studio Grid (.main-container) */}
       <main
         className={`flex-1 grid grid-cols-1 min-h-0 transition-all duration-200 ${
           hideNonEssentialControls
-            ? 'lg:grid-cols-[300px_1fr]'
-            : 'lg:grid-cols-[440px_1fr]'
+            ? 'lg:grid-cols-[48px_1fr_290px]'
+            : 'lg:grid-cols-[48px_1fr_390px]'
         }`}
       >
-        {/* Left Control Panel */}
+        {/* Left Vertical Rail (.sidebar-rail) */}
+        <div
+          aria-hidden="true"
+          className="hidden lg:flex border-r border-[#eeeee2]/12 bg-[#0c0c0e] items-center justify-between py-6 select-none studio-vertical-rail"
+        >
+          <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-[#eeeee2]/50 tabular-nums whitespace-nowrap">
+            {song
+              ? `${song.tracks.length} Tracks / ${scene?.notes.length ?? 0} Notes / ${
+                  quantizeGrid === 'off' ? 'Unquantized' : `Grid ${quantizeGrid}`
+                }`
+              : 'No Active MIDI'}
+          </span>
+          <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-[#00ff66]/80 whitespace-nowrap">
+            {activeThemePreset.label}
+          </span>
+        </div>
+
+        {/* Center Visualizer Stage + Player Controls (.visualizer-pane) */}
+        <section className="studio-dot-grid relative flex flex-col justify-between p-4 lg:p-6 gap-4 min-h-0 overflow-hidden">
+          {/* Section Header: Social Media Export Profile & Quick View Toggle */}
+          <header className="w-full flex flex-wrap items-center justify-between gap-3 shrink-0">
+            <div className="flex items-center gap-3 text-[11px] font-mono uppercase tracking-[0.14em] text-[#eeeee2]/60 tabular-nums">
+              <span className="text-[#eeeee2] font-semibold">
+                {activeExportProfile.label}
+              </span>
+              <span aria-hidden="true">/</span>
+              <span>
+                {activeExportProfile.ratioLabel} ({canvasW}×{canvasH} ·{' '}
+                {activeExportProfile.fps} FPS)
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <select
+                aria-label="Social Media Export Profile"
+                disabled={isExporting}
+                value={exportProfileId}
+                onChange={(e) =>
+                  setExportProfileId(e.target.value as ExportProfileId)
+                }
+                className="bg-[#141416] border border-[#eeeee2]/20 px-2.5 py-1.5 text-[11px] font-mono uppercase tracking-wider text-[#eeeee2] focus:outline-none focus:border-[#00ff66] disabled:opacity-45"
+              >
+                {EXPORT_PROFILES.map((prof) => (
+                  <option key={prof.id} value={prof.id}>
+                    {prof.label} ({prof.width}×{prof.height})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={() =>
+                  setExportProfileId((prev) =>
+                    prev === 'youtube-hd' ? 'reels-shorts' : 'youtube-hd'
+                  )
+                }
+                className="px-3 py-1.5 text-[11px] font-mono uppercase tracking-wider text-[#eeeee2] bg-[#141416] hover:border-[#00ff66] hover:text-[#00ff66] border border-[#eeeee2]/20 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66]"
+              >
+                {activeExportProfile.width <= activeExportProfile.height ? (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">16:9</span>
+                  </>
+                ) : (
+                  <>
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">9:16</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </header>
+
+          {isExporting && (
+            <div className="mx-auto px-4 py-1.5 border border-[#00ff66] bg-[#141416] text-[11px] font-mono uppercase tracking-wider text-[#00ff66] flex items-center gap-2 shrink-0">
+              <Film className="w-3.5 h-3.5" />
+              <span>
+                Recording {activeExportProfile.label} ({canvasW}×{canvasH} at{' '}
+                {activeExportProfile.fps} FPS) — keep tab open
+              </span>
+            </div>
+          )}
+
+          {/* Stage Wrapper & Brutalist Hard-Shadow Frame (.stage) */}
+          <div className="flex-1 min-h-0 flex items-center justify-center py-2">
+            <div
+              className={`relative bg-black border-2 border-[#eeeee2] shadow-[10px_10px_0px_#00ff66] lg:shadow-[18px_18px_0px_#00ff66] flex items-center justify-center transition-all duration-200 ${activeExportProfile.aspectClass}`}
+            >
+              <canvas
+                ref={canvasRef}
+                width={canvasW}
+                height={canvasH}
+                className="w-full h-full block bg-black"
+              />
+              {(isPlaying || isExporting) && (
+                <div className="pointer-events-none absolute bottom-3 left-3 px-2 py-0.5 bg-black/75 border border-[#00ff66]/60 font-mono text-[10px] uppercase tracking-[0.15em] text-[#00ff66] tabular-nums">
+                  {isExporting ? 'REC: LIVE' : `PLAY ${formatClock(currentTime)}`}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Bottom Player Controls (.player-controls) */}
+          <div className="bg-[#141416] border border-[#eeeee2]/15 px-4 lg:px-5 py-3 grid grid-cols-[auto_auto_1fr_auto] items-center gap-3 lg:gap-5 shrink-0">
+            <button
+              type="button"
+              onClick={togglePlayPause}
+              disabled={isExporting || !song}
+              className={`px-4 py-2 text-[11px] font-mono uppercase tracking-wider border transition-colors flex items-center gap-1.5 whitespace-nowrap disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66] ${
+                isPlaying
+                  ? 'bg-[#00ff66] text-black border-[#00ff66] font-semibold'
+                  : 'bg-transparent text-[#eeeee2] border-[#eeeee2]/25 hover:border-[#00ff66] hover:text-[#00ff66]'
+              }`}
+            >
+              {isPlaying ? (
+                <>
+                  <Pause className="w-3.5 h-3.5" />
+                  <span>Pause</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Play</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={stopPlayback}
+              disabled={isExporting || !song}
+              title="Restart from 00:00 (R)"
+              className="px-3 py-2 text-[11px] font-mono uppercase tracking-wider text-[#eeeee2]/80 bg-transparent hover:border-[#eeeee2] hover:text-[#eeeee2] border border-[#eeeee2]/15 transition-colors flex items-center gap-1.5 whitespace-nowrap disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66]"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Restart</span>
+            </button>
+
+            <input
+              type="range"
+              aria-label="Playback timeline"
+              min={0}
+              max={Math.max(1, effectiveDuration)}
+              step={0.01}
+              value={Math.min(effectiveDuration, currentTime)}
+              disabled={isExporting || !song}
+              onChange={(e) => handleSeek(Number(e.target.value))}
+              className="studio-slider w-full"
+            />
+
+            <span className="font-mono tabular-nums text-[11px] uppercase tracking-[0.12em] text-[#eeeee2]/65 whitespace-nowrap">
+              {formatClock(currentTime)} / {formatClock(effectiveDuration)}
+            </span>
+          </div>
+        </section>
+
+        {/* Right Tools Pane (.tools-pane) */}
         <aside
           onMouseEnter={() => setIsPanelInteracting(true)}
           onMouseLeave={() => setIsPanelInteracting(false)}
@@ -868,72 +1180,83 @@ export default function VisualizerStudio() {
               setIsPanelInteracting(false);
             }
           }}
-          className="border-b lg:border-b-0 lg:border-r border-white/[0.08] flex flex-col min-h-0 transition-colors duration-200"
-          style={{ backgroundColor: activeThemePreset.uiPanelBg }}
+          className="border-t-2 lg:border-t-0 lg:border-l-2 border-[#eeeee2] bg-[#141416] flex flex-col min-h-0"
         >
           {/* Segmented Tab Switcher (hidden cleanly in Minimalist mode until hovered/focused) */}
           <div
-            className={`px-5 pt-4 pb-3 border-b border-white/[0.07] shrink-0 ${
+            className={`shrink-0 border-b border-[#eeeee2]/15 bg-[#0c0c0e] ${
               hideNonEssentialControls ? 'hidden' : 'block'
             }`}
           >
-            <div className="grid grid-cols-3 gap-1 p-1 bg-[#0B0F17] rounded-lg border border-white/[0.06]">
+            <div className="grid grid-cols-4 gap-px bg-[#eeeee2]/12">
               <button
                 type="button"
                 onClick={() => setActiveTab('source')}
-                className={`py-2 px-2.5 rounded-md text-xs font-medium transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`py-2.5 px-1.5 text-[10px] font-mono uppercase tracking-wider transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
                   activeTab === 'source'
-                    ? 'bg-white/[0.1] text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-[#141416] text-[#00ff66] font-semibold'
+                    : 'bg-[#0c0c0e] text-[#eeeee2]/60 hover:text-[#eeeee2]'
                 }`}
               >
-                <Music className="w-3.5 h-3.5" />
-                <span>Source & Mix</span>
+                <Music className="w-3.5 h-3.5 shrink-0" />
+                <span>Source</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('convert')}
+                className={`py-2.5 px-1.5 text-[10px] font-mono uppercase tracking-wider transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+                  activeTab === 'convert'
+                    ? 'bg-[#141416] text-[#00ff66] font-semibold'
+                    : 'bg-[#0c0c0e] text-[#eeeee2]/60 hover:text-[#eeeee2]'
+                }`}
+              >
+                <AudioLines className="w-3.5 h-3.5 shrink-0" />
+                <span>MP3→MID</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('physics')}
-                className={`py-2 px-2.5 rounded-md text-xs font-medium transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`py-2.5 px-1.5 text-[10px] font-mono uppercase tracking-wider transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
                   activeTab === 'physics'
-                    ? 'bg-white/[0.1] text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-[#141416] text-[#00ff66] font-semibold'
+                    : 'bg-[#0c0c0e] text-[#eeeee2]/60 hover:text-[#eeeee2]'
                 }`}
               >
-                <Sliders className="w-3.5 h-3.5" />
+                <Sliders className="w-3.5 h-3.5 shrink-0" />
                 <span>Physics</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('visuals')}
-                className={`py-2 px-2.5 rounded-md text-xs font-medium transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`py-2.5 px-1.5 text-[10px] font-mono uppercase tracking-wider transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
                   activeTab === 'visuals'
-                    ? 'bg-white/[0.1] text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-[#141416] text-[#00ff66] font-semibold'
+                    : 'bg-[#0c0c0e] text-[#eeeee2]/60 hover:text-[#eeeee2]'
                 }`}
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Look & Text</span>
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>Look</span>
               </button>
             </div>
           </div>
 
-          {/* Scrollable Tab Body (aside > div:nth-of-type(2) — Focus Selector 4) */}
+          {/* Scrollable Tools Body */}
           <div
-            className={`flex-1 overflow-y-auto studio-scroll p-5 flex-col gap-5 ${
+            className={`flex-1 overflow-y-auto studio-scroll p-5 flex-col gap-6 ${
               hideNonEssentialControls ? 'hidden' : 'flex'
             }`}
           >
-            {/* Always-Accessible Visual Themes Dropdown inside side panel container */}
-            <div className="flex flex-col gap-1.5 pb-4 border-b border-white/[0.07]">
-              <div className="flex items-center justify-between">
+            {/* Always-Accessible Visual Themes / Theme Engine Dropdown */}
+            <div className="flex flex-col gap-2 pb-4 border-b border-[#eeeee2]/12">
+              <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="visualThemesSelect"
-                  className="text-xs font-semibold text-slate-200 flex items-center gap-1.5"
+                  className="text-[11px] font-mono uppercase tracking-[0.14em] text-[#eeeee2]/75 flex items-center gap-1.5"
                 >
-                  <Palette className="w-3.5 h-3.5 text-slate-300" />
+                  <Palette className="w-3.5 h-3.5 text-[#00ff66]" />
                   <span>Visual Themes</span>
                 </label>
-                <span className="text-[11px] text-slate-400 truncate max-w-[185px]">
+                <span className="text-[10px] font-mono text-[#eeeee2]/45 truncate max-w-[170px]">
                   {activeThemePreset.subtitle}
                 </span>
               </div>
@@ -943,7 +1266,7 @@ export default function VisualizerStudio() {
                 onChange={(e) =>
                   applyVisualThemePreset(e.target.value as VisualThemePresetId)
                 }
-                className="w-full bg-[#0B0F17] border border-white/[0.12] rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                className="w-full bg-[#0c0c0e] border border-[#eeeee2]/15 px-3 py-2 text-xs font-mono text-[#eeeee2] focus:outline-none focus:border-[#00ff66]"
               >
                 {VISUAL_THEME_PRESETS.map((preset) => (
                   <option key={preset.id} value={preset.id}>
@@ -955,16 +1278,17 @@ export default function VisualizerStudio() {
 
             {activeTab === 'source' && (
               <>
-                {/* MIDI Upload & Built-in Demo Presets */}
+                {/* Source Selection */}
                 <section className="flex flex-col gap-3">
                   <div className="flex items-center justify-between">
                     <h2
-                      className="text-sm font-semibold text-slate-100"
+                      className="text-xs font-extrabold uppercase tracking-wider text-[#00ff66] flex items-center gap-2"
                       style={{ fontFamily: 'var(--font-display), sans-serif' }}
                     >
-                      01. MIDI Source
+                      <span aria-hidden="true">→</span>
+                      <span>Source Selection</span>
                     </h2>
-                    <span className="text-xs text-slate-400 font-mono tabular-nums">
+                    <span className="text-[11px] font-mono tabular-nums text-[#eeeee2]/50">
                       {scene ? `${scene.notes.length} notes` : '0 notes'}
                     </span>
                   </div>
@@ -990,17 +1314,17 @@ export default function VisualizerStudio() {
                       const f = e.dataTransfer.files?.[0];
                       if (f) void handleFileUpload(f);
                     }}
-                    className={`rounded-xl border border-dashed p-4 text-center cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                    className={`border p-4 text-center cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66] ${
                       isDragging
-                        ? 'border-rose-500 bg-rose-500/10'
-                        : 'border-white/15 bg-white/[0.02] hover:border-white/30 hover:bg-white/[0.04]'
+                        ? 'border-[#00ff66] bg-[#00ff66]/10'
+                        : 'border-[#eeeee2]/15 bg-[#0c0c0e] hover:border-[#00ff66]/60'
                     }`}
                   >
-                    <Upload className="w-5 h-5 mx-auto mb-1.5 text-slate-300" />
-                    <div className="text-xs font-medium text-slate-200">
-                      Drop a .mid / .midi file or click to browse
+                    <Upload className="w-4 h-4 mx-auto mb-1.5 text-[#eeeee2]/70" />
+                    <div className="font-mono text-[11px] uppercase tracking-wider text-[#eeeee2]">
+                      Drop MIDI or Click to Browse
                     </div>
-                    <div className="text-xs text-slate-400 mt-1 truncate px-2">
+                    <div className="font-mono text-[11px] text-[#00ff66] mt-1 truncate px-2">
                       {sourceLabel}
                     </div>
                     <input
@@ -1017,61 +1341,80 @@ export default function VisualizerStudio() {
                   </div>
 
                   {uploadError && (
-                    <p className="text-xs text-rose-400" role="alert">
+                    <p className="text-xs font-mono text-rose-400" role="alert">
                       {uploadError}
                     </p>
                   )}
 
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('convert')}
+                    className="w-full px-3 py-2 border border-[#eeeee2]/15 bg-[#0c0c0e] hover:border-[#00ff66] text-[11px] font-mono uppercase tracking-wider text-[#eeeee2] hover:text-[#00ff66] transition-colors flex items-center justify-between"
+                  >
+                    <span className="flex items-center gap-2">
+                      <AudioLines className="w-3.5 h-3.5 text-[#00ff66]" />
+                      <span>Only have an MP3? Convert MP3 → MIDI</span>
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+
                   <div className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Built-in Demo Melodies</span>
-                    <div className="grid grid-cols-1 gap-1.5">
-                      {DEMO_PRESETS.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          disabled={isExporting}
-                          onClick={() => loadDemoPreset(preset.id)}
-                          className={`w-full text-left px-3 py-2 rounded-lg border text-xs transition-colors flex items-center justify-between disabled:opacity-45 ${
-                            activeDemoId === preset.id && sourceLabel.includes('(Demo)')
-                              ? 'bg-white/[0.1] border-white/30 text-white'
-                              : 'bg-[#0B0F17] border-white/[0.08] text-slate-300 hover:border-white/20'
-                          }`}
-                        >
-                          <span className="font-medium truncate">{preset.label}</span>
-                          <span className="text-[11px] text-slate-400 font-mono tabular-nums shrink-0 ml-2">
-                            {preset.subtitle}
-                          </span>
-                        </button>
-                      ))}
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/50">
+                      Built-in Demo Melodies
+                    </span>
+                    <div className="flex flex-col gap-px bg-[#eeeee2]/12 border border-[#eeeee2]/12">
+                      {DEMO_PRESETS.map((preset) => {
+                        const isSelected =
+                          activeDemoId === preset.id && sourceLabel.includes('(Demo)');
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            disabled={isExporting}
+                            onClick={() => loadDemoPreset(preset.id)}
+                            className={`w-full text-left px-3 py-2.5 text-xs transition-colors flex items-center justify-between disabled:opacity-45 ${
+                              isSelected
+                                ? 'bg-[#19231c] text-[#00ff66]'
+                                : 'bg-[#141416] text-[#eeeee2]/85 hover:bg-[#1b1b1e]'
+                            }`}
+                          >
+                            <span className="font-medium truncate">{preset.label}</span>
+                            <span className="text-[10px] font-mono tabular-nums uppercase tracking-wider shrink-0 ml-2 opacity-75">
+                              {isSelected ? `Active · ${preset.subtitle}` : preset.subtitle}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </section>
 
-                <div className="h-px bg-white/[0.07]" />
-
-                {/* Track & Hand Assignment */}
-                <section className="flex flex-col gap-3">
+                {/* Track & Hand Routing */}
+                <section className="flex flex-col gap-3 pt-2 border-t border-[#eeeee2]/12">
                   <div className="flex items-center justify-between">
                     <h2
-                      className="text-sm font-semibold text-slate-100"
+                      className="text-xs font-extrabold uppercase tracking-wider text-[#00ff66] flex items-center gap-2"
                       style={{ fontFamily: 'var(--font-display), sans-serif' }}
                     >
-                      02. Track & Hand Routing
+                      <span aria-hidden="true">→</span>
+                      <span>Track Routing</span>
                     </h2>
                     {scene && (
-                      <span className="text-xs text-slate-400 font-mono tabular-nums">
+                      <span className="text-[11px] font-mono tabular-nums text-[#eeeee2]/50">
                         {midiNumberToFullName(scene.minMidi)}–{midiNumberToFullName(scene.maxMidi)}
                       </span>
                     )}
                   </div>
 
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Ball 1 (Top / Melody)</span>
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                      Ball 1 (Top / Melody)
+                    </span>
                     <select
                       value={ball1TrackIndex}
                       disabled={isExporting || !song}
                       onChange={(e) => setBall1TrackIndex(Number(e.target.value))}
-                      className="w-full bg-[#0B0F17] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-slate-100 disabled:opacity-45 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                      className="w-full bg-[#0c0c0e] border border-[#eeeee2]/15 px-3 py-2 text-xs font-mono text-[#eeeee2] disabled:opacity-45 focus:outline-none focus:border-[#00ff66]"
                     >
                       {song ? (
                         song.tracks.map((tr) => (
@@ -1087,12 +1430,14 @@ export default function VisualizerStudio() {
                   </label>
 
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Ball 2 (Bottom / Bass)</span>
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                      Ball 2 (Bottom / Bass)
+                    </span>
                     <select
                       value={ball2TrackIndex}
                       disabled={isExporting || !enableBall2 || !song}
                       onChange={(e) => setBall2TrackIndex(Number(e.target.value))}
-                      className="w-full bg-[#0B0F17] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-slate-100 disabled:opacity-45 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                      className="w-full bg-[#0c0c0e] border border-[#eeeee2]/15 px-3 py-2 text-xs font-mono text-[#eeeee2] disabled:opacity-45 focus:outline-none focus:border-[#00ff66]"
                     >
                       {song ? (
                         song.tracks.map((tr) => (
@@ -1114,9 +1459,9 @@ export default function VisualizerStudio() {
                         checked={enableBall2}
                         disabled={isExporting}
                         onChange={(e) => setEnableBall2(e.target.checked)}
-                        className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                        className="w-4 h-4 accent-[#00ff66] cursor-pointer"
                       />
-                      <span className="text-xs text-slate-300">
+                      <span className="text-xs text-[#eeeee2]/85">
                         Enable Ball 2 (Dual-Hand Mode)
                       </span>
                     </label>
@@ -1127,19 +1472,19 @@ export default function VisualizerStudio() {
                         checked={autoSplitMiddleC}
                         disabled={isExporting}
                         onChange={(e) => setAutoSplitMiddleC(e.target.checked)}
-                        className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                        className="w-4 h-4 accent-[#00ff66] cursor-pointer"
                       />
-                      <span className="text-xs text-slate-300">
-                        Auto-Split Single Track at {midiNumberToFullName(splitNote)} (Note {splitNote})
+                      <span className="text-xs text-[#eeeee2]/85">
+                        Auto-Split Single Track at {midiNumberToFullName(splitNote)} ({splitNote})
                       </span>
                     </label>
                   </div>
 
                   {autoSplitMiddleC && (
-                    <div className="flex flex-col gap-1.5 pt-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-400">Split Pitch Threshold</span>
-                        <span className="font-mono tabular-nums text-slate-200">
+                    <div className="flex flex-col gap-2 pt-1">
+                      <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                        <span className="text-[#eeeee2]/55">Split Pitch</span>
+                        <span className="tabular-nums text-[#eeeee2]">
                           {midiNumberToFullName(splitNote)} ({splitNote})
                         </span>
                       </div>
@@ -1157,8 +1502,10 @@ export default function VisualizerStudio() {
                   )}
 
                   <div className="flex flex-col gap-1.5 pt-1">
-                    <span className="text-xs text-slate-400">MIDI Quantize Grid</span>
-                    <div className="grid grid-cols-4 gap-1.5">
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                      MIDI Quantize Grid
+                    </span>
+                    <div className="grid grid-cols-4 gap-px bg-[#eeeee2]/15 border border-[#eeeee2]/15">
                       {(
                         [
                           { id: 'off', label: 'Off' },
@@ -1172,10 +1519,10 @@ export default function VisualizerStudio() {
                           type="button"
                           disabled={isExporting}
                           onClick={() => setQuantizeGrid(q.id)}
-                          className={`py-1.5 px-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-45 ${
+                          className={`py-1.5 px-2 text-[11px] font-mono uppercase transition-colors whitespace-nowrap disabled:opacity-45 ${
                             quantizeGrid === q.id
-                              ? 'border-white/35 bg-white/[0.1] text-white'
-                              : 'border-white/[0.08] bg-[#0B0F17] text-slate-300 hover:border-white/20'
+                              ? 'bg-[#00ff66] text-black font-semibold'
+                              : 'bg-[#0c0c0e] text-[#eeeee2]/75 hover:text-[#eeeee2]'
                           }`}
                         >
                           {q.label}
@@ -1185,21 +1532,20 @@ export default function VisualizerStudio() {
                   </div>
                 </section>
 
-                <div className="h-px bg-white/[0.07]" />
-
-                {/* Audio & Tempo Mix */}
-                <section className="flex flex-col gap-3.5">
+                {/* Mixer */}
+                <section className="flex flex-col gap-4 pt-2 border-t border-[#eeeee2]/12">
                   <h2
-                    className="text-sm font-semibold text-slate-100"
+                    className="text-xs font-extrabold uppercase tracking-wider text-[#00ff66] flex items-center gap-2"
                     style={{ fontFamily: 'var(--font-display), sans-serif' }}
                   >
-                    03. Tempo & Piano Audio Mix
+                    <span aria-hidden="true">→</span>
+                    <span>Mixer & Tempo</span>
                   </h2>
 
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">Playback Tempo</span>
-                      <span className="font-mono tabular-nums text-slate-200">
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                      <span className="text-[#eeeee2]/55">Playback Speed</span>
+                      <span className="tabular-nums text-[#eeeee2]">
                         {tempoScale.toFixed(2)}×
                       </span>
                     </div>
@@ -1218,12 +1564,10 @@ export default function VisualizerStudio() {
                     />
                   </div>
 
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">Master Volume</span>
-                      <span className="font-mono tabular-nums text-slate-200">
-                        {masterVolume}%
-                      </span>
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                      <span className="text-[#eeeee2]/55">Gain</span>
+                      <span className="tabular-nums text-[#eeeee2]">{masterVolume}%</span>
                     </div>
                     <input
                       type="range"
@@ -1236,12 +1580,10 @@ export default function VisualizerStudio() {
                     />
                   </div>
 
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">Concert Hall Reverb</span>
-                      <span className="font-mono tabular-nums text-slate-200">
-                        {reverbMix}%
-                      </span>
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                      <span className="text-[#eeeee2]/55">Reverb</span>
+                      <span className="tabular-nums text-[#eeeee2]">{reverbMix}%</span>
                     </div>
                     <input
                       type="range"
@@ -1257,30 +1599,280 @@ export default function VisualizerStudio() {
               </>
             )}
 
-            {activeTab === 'physics' && (
+            {activeTab === 'convert' && (
               <section className="flex flex-col gap-4">
                 <div className="flex items-center justify-between">
                   <h2
-                    className="text-sm font-semibold text-slate-100"
+                    className="text-xs font-extrabold uppercase tracking-wider text-[#00ff66] flex items-center gap-2"
                     style={{ fontFamily: 'var(--font-display), sans-serif' }}
                   >
-                    Physics, Glow & Camera Framing
+                    <span aria-hidden="true">→</span>
+                    <span>MP3 / Audio to MIDI</span>
+                  </h2>
+                  {audioMeta && (
+                    <span className="text-[11px] font-mono tabular-nums text-[#eeeee2]/55">
+                      {formatClock(audioMeta.duration)}
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-xs text-[#eeeee2]/65 leading-relaxed">
+                  Extract pitched notes from any MP3, WAV, or M4A recording in your browser and link the resulting .mid directly into BounceKeys.
+                </p>
+
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => audioFileInputRef.current?.click()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      audioFileInputRef.current?.click();
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsAudioDragging(true);
+                  }}
+                  onDragLeave={() => setIsAudioDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsAudioDragging(false);
+                    const f = e.dataTransfer.files?.[0];
+                    if (f) void handleAudioFileUpload(f);
+                  }}
+                  className={`border p-4 text-center cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66] ${
+                    isAudioDragging
+                      ? 'border-[#00ff66] bg-[#00ff66]/10'
+                      : 'border-[#eeeee2]/15 bg-[#0c0c0e] hover:border-[#00ff66]/60'
+                  }`}
+                >
+                  <AudioLines className="w-4 h-4 mx-auto mb-1.5 text-[#00ff66]" />
+                  <div className="font-mono text-[11px] uppercase tracking-wider text-[#eeeee2]">
+                    Drop MP3 / WAV or Click to Browse
+                  </div>
+                  <div className="font-mono text-[11px] text-[#00ff66] mt-1 truncate px-2">
+                    {audioFile ? audioFile.name : 'No audio selected'}
+                  </div>
+                  <input
+                    ref={audioFileInputRef}
+                    type="file"
+                    accept=".mp3,.wav,.ogg,.m4a,.aac,.flac,audio/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleAudioFileUpload(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+
+                {audioPreviewUrl && audioMeta && (
+                  <div className="border border-[#eeeee2]/12 bg-[#0c0c0e] p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#eeeee2]/55 tabular-nums">
+                      <span>{Math.round(audioMeta.sampleRate / 1000)} kHz · {audioMeta.channels}ch</span>
+                      <span>{formatClock(audioMeta.duration)}</span>
+                    </div>
+                    <audio controls src={audioPreviewUrl} className="w-full h-8" />
+                  </div>
+                )}
+
+                {convertError && (
+                  <p className="text-xs font-mono text-rose-400" role="alert">
+                    {convertError}
+                  </p>
+                )}
+
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                    Pitch Detection Mode
+                  </span>
+                  <div className="grid grid-cols-2 gap-px bg-[#eeeee2]/15 border border-[#eeeee2]/15">
+                    <button
+                      type="button"
+                      disabled={isConvertingAudio}
+                      onClick={() => setConvertMode('polyphonic')}
+                      className={`py-2 px-2 text-[11px] font-mono uppercase transition-colors ${
+                        convertMode === 'polyphonic'
+                          ? 'bg-[#00ff66] text-black font-semibold'
+                          : 'bg-[#0c0c0e] text-[#eeeee2]/75 hover:text-[#eeeee2]'
+                      }`}
+                    >
+                      Piano / Chords
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isConvertingAudio}
+                      onClick={() => setConvertMode('monophonic')}
+                      className={`py-2 px-2 text-[11px] font-mono uppercase transition-colors ${
+                        convertMode === 'monophonic'
+                          ? 'bg-[#00ff66] text-black font-semibold'
+                          : 'bg-[#0c0c0e] text-[#eeeee2]/75 hover:text-[#eeeee2]'
+                      }`}
+                    >
+                      Solo Melody
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                    <span className="text-[#eeeee2]/55">Note Sensitivity</span>
+                    <span className="tabular-nums text-[#eeeee2]">
+                      {Math.round(convertSensitivity * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={0.95}
+                    step={0.05}
+                    disabled={isConvertingAudio}
+                    value={convertSensitivity}
+                    onChange={(e) => setConvertSensitivity(Number(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                    <span className="text-[#eeeee2]/55">Min Note Duration</span>
+                    <span className="tabular-nums text-[#eeeee2]">{convertMinNoteMs} ms</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={50}
+                    max={200}
+                    step={5}
+                    disabled={isConvertingAudio}
+                    value={convertMinNoteMs}
+                    onChange={(e) => setConvertMinNoteMs(Number(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                    Output Quantize Snap
+                  </span>
+                  <div className="grid grid-cols-3 gap-px bg-[#eeeee2]/15 border border-[#eeeee2]/15">
+                    {(['off', '1/8', '1/16'] as ConverterQuantize[]).map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        disabled={isConvertingAudio}
+                        onClick={() => setConvertQuantize(q)}
+                        className={`py-1.5 px-2 text-[11px] font-mono uppercase transition-colors ${
+                          convertQuantize === q
+                            ? 'bg-[#00ff66] text-black font-semibold'
+                            : 'bg-[#0c0c0e] text-[#eeeee2]/75 hover:text-[#eeeee2]'
+                        }`}
+                      >
+                        {q === 'off' ? 'Off' : q}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoLinkToStudio}
+                    onChange={(e) => setAutoLinkToStudio(e.target.checked)}
+                    className="w-4 h-4 accent-[#00ff66] cursor-pointer"
+                  />
+                  <span className="text-xs text-[#eeeee2]/85">
+                    Auto-link converted MIDI into BounceKeys
+                  </span>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={!audioMeta || isConvertingAudio || isExporting}
+                  onClick={() => void runMp3ToMidiConversion()}
+                  className="w-full py-3 px-4 bg-[#00ff66] text-black hover:bg-[#3bff88] text-xs font-extrabold uppercase tracking-wider transition-colors disabled:opacity-45"
+                  style={{ fontFamily: 'var(--font-display), sans-serif' }}
+                >
+                  {isConvertingAudio ? 'Converting Audio...' : 'Convert MP3 to .MID'}
+                </button>
+
+                {isConvertingAudio && (
+                  <div className="border border-[#00ff66]/50 bg-[#0c0c0e] p-3 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider">
+                      <span className="text-[#00ff66]">{convertStage}</span>
+                      <span className="tabular-nums text-[#eeeee2]">{convertProgress}%</span>
+                    </div>
+                    <div className="h-1.5 w-full bg-[#eeeee2]/15 overflow-hidden">
+                      <div
+                        className="h-full bg-[#00ff66] transition-[width] duration-150"
+                        style={{ width: `${convertProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {convertResult && (
+                  <div className="border border-[#00ff66]/60 bg-[#0c0c0e] p-3.5 flex flex-col gap-3">
+                    <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider">
+                      <span className="text-[#00ff66] font-semibold">MIDI Ready</span>
+                      <span className="tabular-nums text-[#eeeee2]/70">
+                        {convertResult.estimatedBpm} BPM · {convertResult.noteCount} notes
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-[#eeeee2]/65 tabular-nums flex items-center justify-between">
+                      <span>
+                        Range {midiNumberToFullName(convertResult.minMidi)}–
+                        {midiNumberToFullName(convertResult.maxMidi)}
+                      </span>
+                      <span>
+                        R:{convertResult.melodyCount} / L:{convertResult.bassCount}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={linkConvertedMidiToApp}
+                        className="py-2 px-2.5 bg-[#00ff66] text-black hover:bg-[#3bff88] text-[11px] font-mono font-semibold uppercase tracking-wider transition-colors"
+                      >
+                        Load in Studio
+                      </button>
+                      <button
+                        type="button"
+                        onClick={downloadConvertedMidi}
+                        className="py-2 px-2.5 border border-[#eeeee2]/25 hover:border-[#00ff66] text-[#eeeee2] hover:text-[#00ff66] text-[11px] font-mono uppercase tracking-wider transition-colors flex items-center justify-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Save .MID</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {activeTab === 'physics' && (
+              <section className="flex flex-col gap-5">
+                <div className="flex items-center justify-between">
+                  <h2
+                    className="text-xs font-extrabold uppercase tracking-wider text-[#00ff66] flex items-center gap-2"
+                    style={{ fontFamily: 'var(--font-display), sans-serif' }}
+                  >
+                    <span aria-hidden="true">→</span>
+                    <span>Physics & Bloom</span>
                   </h2>
                   <button
                     type="button"
                     onClick={resetPhysicsDefaults}
-                    className="text-xs text-slate-400 hover:text-white transition-colors"
+                    className="text-[11px] font-mono uppercase tracking-wider text-[#eeeee2]/60 hover:text-[#00ff66] transition-colors"
                   >
                     Reset defaults
                   </button>
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Scroll Speed</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {scrollSpeed} px/s
-                    </span>
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                    <span className="text-[#eeeee2]/55">Scroll Speed</span>
+                    <span className="tabular-nums text-[#eeeee2]">{scrollSpeed} px/s</span>
                   </div>
                   <input
                     type="range"
@@ -1293,10 +1885,10 @@ export default function VisualizerStudio() {
                   />
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Bounce Arc Height</span>
-                    <span className="font-mono tabular-nums text-slate-200">
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                    <span className="text-[#eeeee2]/55">Bounce Arc Height</span>
+                    <span className="tabular-nums text-[#eeeee2]">
                       {bounceHeight.toFixed(2)}×
                     </span>
                   </div>
@@ -1311,12 +1903,10 @@ export default function VisualizerStudio() {
                   />
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Ball Size (Radius)</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {ballRadius} px
-                    </span>
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                    <span className="text-[#eeeee2]/55">Ball Size</span>
+                    <span className="tabular-nums text-[#eeeee2]">{ballRadius} px</span>
                   </div>
                   <input
                     type="range"
@@ -1329,10 +1919,10 @@ export default function VisualizerStudio() {
                   />
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Comet Trail Length</span>
-                    <span className="font-mono tabular-nums text-slate-200">
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                    <span className="text-[#eeeee2]/55">Comet Trail Length</span>
+                    <span className="tabular-nums text-[#eeeee2]">
                       {Math.round(trailLength * 100)}%
                     </span>
                   </div>
@@ -1347,10 +1937,10 @@ export default function VisualizerStudio() {
                   />
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Playhead Horizontal Position</span>
-                    <span className="font-mono tabular-nums text-slate-200">
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                    <span className="text-[#eeeee2]/55">Playhead Position</span>
+                    <span className="tabular-nums text-[#eeeee2]">
                       {Math.round(playheadRatio * 100)}%
                     </span>
                   </div>
@@ -1365,10 +1955,10 @@ export default function VisualizerStudio() {
                   />
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Bloom Intensity</span>
-                    <span className="font-mono tabular-nums text-slate-200">
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                    <span className="text-[#eeeee2]/55">Bloom Intensity</span>
+                    <span className="tabular-nums text-[#eeeee2]">
                       {Math.round(bloomIntensity * 100)}%
                     </span>
                   </div>
@@ -1388,9 +1978,9 @@ export default function VisualizerStudio() {
                     type="checkbox"
                     checked={showParticleBurst}
                     onChange={(e) => setShowParticleBurst(e.target.checked)}
-                    className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                    className="w-4 h-4 accent-[#00ff66] cursor-pointer"
                   />
-                  <span className="text-xs text-slate-300">
+                  <span className="text-xs text-[#eeeee2]/85">
                     Impact Particle Burst
                   </span>
                 </label>
@@ -1399,30 +1989,33 @@ export default function VisualizerStudio() {
 
             {activeTab === 'visuals' && (
               <>
-                <section className="flex flex-col gap-3.5">
+                <section className="flex flex-col gap-4">
                   <h2
-                    className="text-sm font-semibold text-slate-100"
+                    className="text-xs font-extrabold uppercase tracking-wider text-[#00ff66] flex items-center gap-2"
                     style={{ fontFamily: 'var(--font-display), sans-serif' }}
                   >
-                    Theme, Glow & Note Palette
+                    <span aria-hidden="true">→</span>
+                    <span>Palette & Glow</span>
                   </h2>
 
                   <div className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Background Gradient</span>
-                    <div className="grid grid-cols-2 gap-1.5">
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                      Background Gradient
+                    </span>
+                    <div className="grid grid-cols-2 gap-px bg-[#eeeee2]/12 border border-[#eeeee2]/12">
                       {(Object.keys(BG_THEMES) as BgThemeId[]).map((id) => (
                         <button
                           key={id}
                           type="button"
                           onClick={() => setBgTheme(id)}
-                          className={`px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors flex items-center gap-2 ${
+                          className={`px-3 py-2 text-xs font-mono text-left transition-colors flex items-center gap-2 ${
                             bgTheme === id
-                              ? 'border-white/35 bg-white/[0.1] text-white'
-                              : 'border-white/[0.08] bg-[#0B0F17] text-slate-300 hover:border-white/20'
+                              ? 'bg-[#19231c] text-[#00ff66]'
+                              : 'bg-[#0c0c0e] text-[#eeeee2]/75 hover:text-[#eeeee2]'
                           }`}
                         >
                           <span
-                            className="w-3 h-3 rounded-full shrink-0 border border-white/20"
+                            className="w-2.5 h-2.5 shrink-0 border border-[#eeeee2]/30"
                             style={{ backgroundColor: BG_THEMES[id].bottom }}
                           />
                           <span className="truncate">{BG_THEMES[id].label}</span>
@@ -1432,25 +2025,27 @@ export default function VisualizerStudio() {
                   </div>
 
                   <div className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Note Bar Color Mode</span>
-                    <div className="grid grid-cols-3 gap-1.5">
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                      Note Bar Color Mode
+                    </span>
+                    <div className="grid grid-cols-3 gap-px bg-[#eeeee2]/12 border border-[#eeeee2]/12">
                       {(
                         [
-                          { id: 'pitch', label: 'Pitch Class' },
+                          { id: 'pitch', label: 'Pitch' },
                           { id: 'sunset', label: 'Sunset' },
                           { id: 'mono', label: 'Mono' },
                           { id: 'ice', label: 'Aurora' },
-                          { id: 'ball', label: 'Match Balls' },
+                          { id: 'ball', label: 'Balls' },
                         ] as { id: NoteColorMode; label: string }[]
                       ).map((mode) => (
                         <button
                           key={mode.id}
                           type="button"
                           onClick={() => setNoteColorMode(mode.id)}
-                          className={`py-2 px-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                          className={`py-2 px-2 text-[11px] font-mono uppercase transition-colors whitespace-nowrap ${
                             noteColorMode === mode.id
-                              ? 'border-white/35 bg-white/[0.1] text-white'
-                              : 'border-white/[0.08] bg-[#0B0F17] text-slate-300 hover:border-white/20'
+                              ? 'bg-[#00ff66] text-black font-semibold'
+                              : 'bg-[#0c0c0e] text-[#eeeee2]/75 hover:text-[#eeeee2]'
                           }`}
                         >
                           {mode.label}
@@ -1461,14 +2056,16 @@ export default function VisualizerStudio() {
 
                   <div className="grid grid-cols-2 gap-3 pt-1">
                     <div className="flex flex-col gap-1.5">
-                      <span className="text-xs text-slate-400">Ball 1 Color</span>
+                      <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                        Ball 1 Color
+                      </span>
                       <div className="flex items-center gap-1.5">
                         <input
                           type="color"
                           aria-label="Ball 1 Color"
                           value={ball1Color}
                           onChange={(e) => setBall1Color(e.target.value)}
-                          className="w-8 h-7 rounded bg-transparent border border-white/15 cursor-pointer p-0.5"
+                          className="w-7 h-7 bg-transparent border border-[#eeeee2]/20 cursor-pointer p-0.5"
                         />
                         {BALL1_PRESETS.map((hex) => (
                           <button
@@ -1476,10 +2073,10 @@ export default function VisualizerStudio() {
                             type="button"
                             aria-label={`Set Ball 1 color ${hex}`}
                             onClick={() => setBall1Color(hex)}
-                            className={`w-5 h-5 rounded-full border transition-transform ${
+                            className={`w-5 h-5 border transition-transform ${
                               ball1Color.toUpperCase() === hex
-                                ? 'border-white scale-110'
-                                : 'border-white/20 hover:scale-105'
+                                ? 'border-[#00ff66] scale-110'
+                                : 'border-[#eeeee2]/25 hover:scale-105'
                             }`}
                             style={{ backgroundColor: hex }}
                           />
@@ -1488,14 +2085,16 @@ export default function VisualizerStudio() {
                     </div>
 
                     <div className="flex flex-col gap-1.5">
-                      <span className="text-xs text-slate-400">Ball 2 Color</span>
+                      <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                        Ball 2 Color
+                      </span>
                       <div className="flex items-center gap-1.5">
                         <input
                           type="color"
                           aria-label="Ball 2 Color"
                           value={ball2Color}
                           onChange={(e) => setBall2Color(e.target.value)}
-                          className="w-8 h-7 rounded bg-transparent border border-white/15 cursor-pointer p-0.5"
+                          className="w-7 h-7 bg-transparent border border-[#eeeee2]/20 cursor-pointer p-0.5"
                         />
                         {BALL2_PRESETS.map((hex) => (
                           <button
@@ -1503,10 +2102,10 @@ export default function VisualizerStudio() {
                             type="button"
                             aria-label={`Set Ball 2 color ${hex}`}
                             onClick={() => setBall2Color(hex)}
-                            className={`w-5 h-5 rounded-full border transition-transform ${
+                            className={`w-5 h-5 border transition-transform ${
                               ball2Color.toUpperCase() === hex
-                                ? 'border-white scale-110'
-                                : 'border-white/20 hover:scale-105'
+                                ? 'border-[#00ff66] scale-110'
+                                : 'border-[#eeeee2]/25 hover:scale-105'
                             }`}
                             style={{ backgroundColor: hex }}
                           />
@@ -1515,10 +2114,10 @@ export default function VisualizerStudio() {
                     </div>
                   </div>
 
-                  <div className="flex flex-col gap-1.5 pt-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">Bloom Intensity</span>
-                      <span className="font-mono tabular-nums text-slate-200">
+                  <div className="flex flex-col gap-2 pt-1">
+                    <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.12em]">
+                      <span className="text-[#eeeee2]/55">Bloom Intensity</span>
+                      <span className="tabular-nums text-[#eeeee2]">
                         {Math.round(bloomIntensity * 100)}%
                       </span>
                     </div>
@@ -1539,9 +2138,9 @@ export default function VisualizerStudio() {
                         type="checkbox"
                         checked={showParticleBurst}
                         onChange={(e) => setShowParticleBurst(e.target.checked)}
-                        className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                        className="w-4 h-4 accent-[#00ff66] cursor-pointer"
                       />
-                      <span className="text-xs text-slate-300">
+                      <span className="text-xs text-[#eeeee2]/85">
                         Impact Particle Burst
                       </span>
                     </label>
@@ -1551,9 +2150,9 @@ export default function VisualizerStudio() {
                         type="checkbox"
                         checked={showNoteLabels}
                         onChange={(e) => setShowNoteLabels(e.target.checked)}
-                        className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                        className="w-4 h-4 accent-[#00ff66] cursor-pointer"
                       />
-                      <span className="text-xs text-slate-300">
+                      <span className="text-xs text-[#eeeee2]/85">
                         Show Note Name Labels (C, D, F#)
                       </span>
                     </label>
@@ -1563,9 +2162,9 @@ export default function VisualizerStudio() {
                         type="checkbox"
                         checked={showGridLines}
                         onChange={(e) => setShowGridLines(e.target.checked)}
-                        className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                        className="w-4 h-4 accent-[#00ff66] cursor-pointer"
                       />
-                      <span className="text-xs text-slate-300">
+                      <span className="text-xs text-[#eeeee2]/85">
                         Show Piano-Roll & Beat Grid Lines
                       </span>
                     </label>
@@ -1575,52 +2174,57 @@ export default function VisualizerStudio() {
                         type="checkbox"
                         checked={showRipples}
                         onChange={(e) => setShowRipples(e.target.checked)}
-                        className="w-4 h-4 rounded accent-rose-500 cursor-pointer"
+                        className="w-4 h-4 accent-[#00ff66] cursor-pointer"
                       />
-                      <span className="text-xs text-slate-300">
+                      <span className="text-xs text-[#eeeee2]/85">
                         Show Note Impact Ripples
                       </span>
                     </label>
                   </div>
                 </section>
 
-                <div className="h-px bg-white/[0.07]" />
-
-                <section className="flex flex-col gap-3">
+                <section className="flex flex-col gap-3 pt-2 border-t border-[#eeeee2]/12">
                   <h2
-                    className="text-sm font-semibold text-slate-100"
+                    className="text-xs font-extrabold uppercase tracking-wider text-[#00ff66] flex items-center gap-2"
                     style={{ fontFamily: 'var(--font-display), sans-serif' }}
                   >
-                    Viral Hooks & Creator Watermark
+                    <span aria-hidden="true">→</span>
+                    <span>Viral Hooks & Text</span>
                   </h2>
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Hook Text (First 4 seconds)</span>
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                      Hook Text (First 4s)
+                    </span>
                     <input
                       type="text"
                       value={hookText}
                       onChange={(e) => setHookText(e.target.value)}
                       placeholder="GUESS THE SONG"
-                      className="w-full bg-[#0B0F17] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                      className="w-full bg-[#0c0c0e] border border-[#eeeee2]/15 px-3 py-2 text-xs font-mono text-[#eeeee2] placeholder:text-[#eeeee2]/30 focus:outline-none focus:border-[#00ff66]"
                     />
                   </label>
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Song Title Reveal (End of song)</span>
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                      Song Title Reveal (Outro)
+                    </span>
                     <input
                       type="text"
                       value={revealTitle}
                       onChange={(e) => setRevealTitle(e.target.value)}
                       placeholder="Song Title"
-                      className="w-full bg-[#0B0F17] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                      className="w-full bg-[#0c0c0e] border border-[#eeeee2]/15 px-3 py-2 text-xs font-mono text-[#eeeee2] placeholder:text-[#eeeee2]/30 focus:outline-none focus:border-[#00ff66]"
                     />
                   </label>
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs text-slate-400">Creator Handle Watermark (Optional)</span>
+                    <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#eeeee2]/55">
+                      Creator Watermark (Optional)
+                    </span>
                     <input
                       type="text"
                       value={watermarkText}
                       onChange={(e) => setWatermarkText(e.target.value)}
                       placeholder="@yourchannel"
-                      className="w-full bg-[#0B0F17] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                      className="w-full bg-[#0c0c0e] border border-[#eeeee2]/15 px-3 py-2 text-xs font-mono text-[#eeeee2] placeholder:text-[#eeeee2]/30 focus:outline-none focus:border-[#00ff66]"
                     />
                   </label>
                 </section>
@@ -1631,196 +2235,107 @@ export default function VisualizerStudio() {
           {/* Minimalist Mode Hover Hint */}
           {hideNonEssentialControls && (
             <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3">
-              <p className="text-xs text-slate-400">
-                Minimalist mode active — hover or focus here to reveal studio controls.
+              <p className="text-xs font-mono uppercase tracking-wider text-[#eeeee2]/55 leading-relaxed">
+                Minimalist mode active — hover or focus panel to reveal controls.
               </p>
               <button
                 type="button"
                 onClick={() => setIsPanelInteracting(true)}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08]"
+                className="px-3.5 py-2 text-[11px] font-mono uppercase tracking-wider text-[#eeeee2] bg-[#0c0c0e] hover:border-[#00ff66] hover:text-[#00ff66] border border-[#eeeee2]/20 transition-colors"
               >
                 Show Controls
               </button>
             </div>
           )}
 
-          {/* Pinned Playback & Export Dock */}
-          <div className="shrink-0 p-5 border-t border-white/[0.08] bg-[#0E141F] flex flex-col gap-3">
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-400">Timeline · Space to Play/Pause</span>
-                <span className="font-mono tabular-nums text-slate-200">
-                  {formatClock(currentTime)} / {formatClock(effectiveDuration)}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(1, effectiveDuration)}
-                step={0.01}
-                value={Math.min(effectiveDuration, currentTime)}
-                disabled={isExporting || !song}
-                onChange={(e) => handleSeek(Number(e.target.value))}
-                className="studio-slider w-full"
-              />
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                onClick={togglePlayPause}
-                disabled={isExporting || !song}
-                className="flex-1 py-2.5 px-4 rounded-lg text-xs font-semibold text-white transition-colors flex items-center justify-center gap-2 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
-                style={{
-                  backgroundColor: activeThemePreset.uiAccentHex,
-                  color:
-                    activeThemePreset.id === 'monochrome-studio' ? '#090D16' : '#FFFFFF',
-                }}
-              >
-                {isPlaying ? (
-                  <>
-                    <Pause className="w-3.5 h-3.5" />
-                    <span>Pause</span>
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-3.5 h-3.5" />
-                    <span>Play</span>
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={stopPlayback}
-                disabled={isExporting || !song}
-                className="py-2.5 px-4 rounded-lg text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] transition-colors flex items-center justify-center gap-2 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Restart</span>
-              </button>
-            </div>
-
+          {/* Pinned Bottom Action Grid (.action-grid) */}
+          <div className="shrink-0 p-5 border-t border-[#eeeee2]/15 bg-[#141416] flex flex-col gap-2.5">
             {!isExporting ? (
-              <div className="flex items-center gap-2">
+              <div className="grid grid-cols-2 gap-2">
+                <div className="col-span-2 flex flex-col gap-1">
+                  <span className="text-[10px] font-mono uppercase tracking-[0.14em] text-[#eeeee2]/50">
+                    Export Target ({activeExportProfile.width}×{activeExportProfile.height} ·{' '}
+                    {activeExportProfile.fps} FPS)
+                  </span>
+                  <select
+                    aria-label="Export Target Profile"
+                    value={exportProfileId}
+                    onChange={(e) =>
+                      setExportProfileId(e.target.value as ExportProfileId)
+                    }
+                    className="w-full bg-[#0c0c0e] border border-[#eeeee2]/15 px-2.5 py-2 text-[11px] font-mono text-[#eeeee2] focus:outline-none focus:border-[#00ff66]"
+                  >
+                    {EXPORT_PROFILES.map((prof) => (
+                      <option key={`dock-${prof.id}`} value={prof.id}>
+                        {prof.label} · {prof.ratioLabel} ({prof.width}×{prof.height})
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 <button
                   type="button"
                   onClick={startReelExport}
                   disabled={!song}
-                  className="flex-1 py-2.5 px-3 rounded-lg text-xs font-semibold text-slate-950 bg-slate-100 hover:bg-white transition-colors flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  className="col-span-2 bg-[#00ff66] text-black hover:bg-[#3bff88] py-3.5 px-4 text-xs font-extrabold uppercase tracking-wider transition-colors flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#eeeee2]"
+                  style={{ fontFamily: 'var(--font-display), sans-serif' }}
                 >
                   <Film className="w-4 h-4 shrink-0" />
-                  <span>Export & Record Reel Video</span>
+                  <span>Begin Export ({activeExportProfile.ratioLabel})</span>
                 </button>
                 <button
                   type="button"
                   onClick={resetAllStudio}
                   disabled={isExporting}
                   title="Clear MIDI and reset studio to defaults"
-                  className="py-2.5 px-3 rounded-lg text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-rose-500/20 hover:text-rose-200 border border-white/[0.08] hover:border-rose-500/40 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                  className="py-2.5 px-3 text-[11px] font-mono uppercase tracking-wider text-[#eeeee2] bg-transparent hover:border-rose-400 hover:text-rose-300 border border-[#eeeee2]/20 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66]"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Reset All</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExportProfileId((prev) => {
+                      const idx = EXPORT_PROFILES.findIndex((p) => p.id === prev);
+                      return EXPORT_PROFILES[(idx + 1) % EXPORT_PROFILES.length].id;
+                    })
+                  }
+                  disabled={isExporting}
+                  title="Cycle social media export dimensions"
+                  className="py-2.5 px-3 text-[11px] font-mono uppercase tracking-wider text-[#eeeee2] bg-transparent hover:border-[#00ff66] hover:text-[#00ff66] border border-[#eeeee2]/20 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00ff66]"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Next Size</span>
+                </button>
               </div>
             ) : (
-              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 flex flex-col gap-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-rose-200">{exportMessage}</span>
-                  <span className="font-mono tabular-nums text-rose-100">
-                    {exportProgress}%
-                  </span>
+              <div className="border border-[#00ff66] bg-[#0c0c0e] p-3 flex flex-col gap-2">
+                <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider">
+                  <span className="text-[#00ff66]">{exportMessage}</span>
+                  <span className="tabular-nums text-[#eeeee2]">{exportProgress}%</span>
                 </div>
-                <div className="h-1.5 w-full bg-white/10 rounded-full overflow-hidden">
+                <div className="h-1.5 w-full bg-[#eeeee2]/15 overflow-hidden">
                   <div
-                    className="h-full bg-rose-500 transition-[width] duration-150"
+                    className="h-full bg-[#00ff66] transition-[width] duration-150"
                     style={{ width: `${exportProgress}%` }}
                   />
                 </div>
                 <button
                   type="button"
                   onClick={cancelExport}
-                  className="mt-1 py-1.5 px-3 rounded-md text-xs font-medium text-rose-100 bg-rose-500/20 hover:bg-rose-500/30 transition-colors flex items-center justify-center gap-1.5"
+                  className="mt-1 py-2 px-3 border border-rose-400/50 text-[11px] font-mono uppercase tracking-wider text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 transition-colors flex items-center justify-center gap-1.5"
                 >
                   <Square className="w-3 h-3" />
                   <span>Cancel Export</span>
                 </button>
               </div>
             )}
+
+            <div className="pt-1 text-center font-mono text-[10px] uppercase tracking-[0.16em] text-[#eeeee2]/40">
+              BounceKeys Studio · Built for Creators
+            </div>
           </div>
         </aside>
-
-        {/* Right Preview Stage (main > section:nth-of-type(1) — Focus Selector 1) */}
-        <section
-          className="relative flex flex-col items-center justify-between p-4 lg:p-6 min-h-0 transition-colors duration-200"
-          style={{ backgroundColor: activeThemePreset.uiSurfaceBg }}
-        >
-          {/* Section Header with Classic Vertical Reel (9:16) vs Landscape Cinematic (16:9) View Toggle */}
-          <header className="w-full max-w-[980px] flex items-center justify-between gap-4 pb-3 shrink-0">
-            <div className="flex items-center gap-2.5 text-xs text-slate-400 font-mono tabular-nums">
-              <span className="text-slate-200 font-sans font-medium">
-                {aspectMode === 'vertical'
-                  ? 'Classic Vertical Reel'
-                  : 'Landscape Cinematic'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {aspectMode === 'vertical' ? '9:16 (1080×1920)' : '16:9 (1920×1080)'}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              disabled={isExporting}
-              onClick={() =>
-                setAspectMode((prev) =>
-                  prev === 'vertical' ? 'landscape' : 'vertical'
-                )
-              }
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-            >
-              {aspectMode === 'vertical' ? (
-                <>
-                  <Maximize2 className="w-3.5 h-3.5" />
-                  <span>Switch to Landscape Cinematic (16:9)</span>
-                </>
-              ) : (
-                <>
-                  <Smartphone className="w-3.5 h-3.5" />
-                  <span>Switch to Classic Vertical Reel (9:16)</span>
-                </>
-              )}
-            </button>
-          </header>
-
-          {isExporting && (
-            <div className="mb-2 px-4 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-200 flex items-center gap-2 shrink-0">
-              <Film className="w-3.5 h-3.5 text-rose-400" />
-              <span>
-                Recording {canvasW}×{canvasH} at 60 FPS — keep this tab open until download starts
-              </span>
-            </div>
-          )}
-
-          {/* Frame Container (section:nth-of-type(1) > div:nth-of-type(1) — Focus Selector 3) */}
-          <div
-            className={`my-auto bg-[#050811] border border-white/[0.12] shadow-2xl flex items-center justify-center transition-all duration-200 ${
-              aspectMode === 'vertical'
-                ? 'h-[68vh] lg:h-[calc(100vh-148px)] max-h-[820px] aspect-[9/16] rounded-[30px] p-2.5'
-                : 'w-full max-w-[960px] max-h-[calc(100vh-156px)] aspect-video rounded-[22px] p-2.5'
-            }`}
-          >
-            {/* Canvas (section:nth-of-type(1) > div:nth-of-type(1) > canvas:nth-of-type(1) — Focus Selector 2) */}
-            <canvas
-              ref={canvasRef}
-              width={canvasW}
-              height={canvasH}
-              className={`w-full h-full block bg-[#08101E] ${
-                aspectMode === 'vertical' ? 'rounded-[22px]' : 'rounded-[14px]'
-              }`}
-            />
-          </div>
-        </section>
       </main>
     </div>
   );

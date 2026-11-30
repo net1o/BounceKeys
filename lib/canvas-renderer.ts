@@ -517,7 +517,6 @@ export class ReelCanvasEngine {
       beatTimes,
     } = opts;
 
-    const isLandscape = canvasHeight < 1400;
     const playheadX = Math.round(
       canvasWidth * Math.max(0.2, Math.min(0.55, playheadRatio))
     );
@@ -817,7 +816,7 @@ export class ReelCanvasEngine {
 
     // 8. World-Anchored Comet Trails
     const shiftX = worldDt > 0 ? scrollSpeed * worldDt : 0;
-    const maxTrailDist = Math.max(40, (isLandscape ? 540 : 480) * trailLength);
+    const maxTrailDist = Math.max(40, canvasWidth * 0.44 * trailLength);
     const maxTrailPts = Math.max(2, Math.round(72 * trailLength));
 
     const updateAndDrawTrail = (
@@ -890,9 +889,10 @@ export class ReelCanvasEngine {
     }
 
     // 10. Viral Hook Text (first 4 seconds with smooth fade-in and fade-out)
-    const overlayY = isLandscape ? 92 : 185;
-    const hookFontSize = isLandscape ? 48 : 64;
-    const revealFontSize = isLandscape ? 44 : 56;
+    const minDim = Math.min(canvasWidth, canvasHeight);
+    const overlayY = Math.round(canvasHeight * 0.092);
+    const hookFontSize = Math.round(minDim * 0.056);
+    const revealFontSize = Math.round(minDim * 0.05);
 
     const trimmedHook = hookText.trim();
     if (trimmedHook && currentTime <= 4.0) {
@@ -938,11 +938,15 @@ export class ReelCanvasEngine {
     const trimmedWatermark = watermarkText.trim();
     if (trimmedWatermark) {
       ctx.save();
-      ctx.font = `600 ${isLandscape ? 22 : 26}px "DM Sans", system-ui, sans-serif`;
+      ctx.font = `600 ${Math.round(minDim * 0.024)}px "DM Sans", system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = 'rgba(241, 245, 249, 0.45)';
-      ctx.fillText(trimmedWatermark, canvasWidth / 2, canvasHeight - (isLandscape ? 44 : 72));
+      ctx.fillText(
+        trimmedWatermark,
+        canvasWidth / 2,
+        canvasHeight - Math.round(canvasHeight * 0.038)
+      );
       ctx.restore();
     }
   }
